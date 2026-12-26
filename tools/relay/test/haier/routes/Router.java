@@ -37,7 +37,7 @@ public final class Router {
     return ts;
   }
 
-  private static byte[] segment() throws IOException {
+  private static byte[] segment(byte[] plain) throws IOException {
     try {
       javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
       byte[] iv = new byte[16];
@@ -46,7 +46,7 @@ public final class Router {
           javax.crypto.Cipher.ENCRYPT_MODE,
           new javax.crypto.spec.SecretKeySpec(key, "AES"),
           new javax.crypto.spec.IvParameterSpec(iv));
-      return c.doFinal(fixture());
+      return c.doFinal(plain);
     } catch (Exception e) {
       throw new IOException(e);
     }
@@ -64,6 +64,26 @@ public final class Router {
                   .protocol(Protocol.HTTP_1_1)
                   .code(200)
                   .message("OK");
+          if (path.equals("/large.m3u8") || path.equals("/unknown.m3u8")) {
+            String first = path.equals("/large.m3u8") ? "large.ts" : "unknown.ts";
+            return response
+                .body(
+                    ResponseBody.create(
+                        null,
+                        "#EXTM3U\n#EXT-X-TARGETDURATION:7\n#EXTINF:7,\n"
+                            + first
+                            + "\n#EXTINF:7,\nsmall.ts\n#EXT-X-ENDLIST\n"))
+                .build();
+          }
+          if (path.equals("/large.ts") || path.equals("/unknown.ts")) {
+            byte[] bytes = new byte[5 * 1024 * 1024];
+            java.util.Arrays.fill(bytes, (byte) 'z');
+            if (path.equals("/unknown.ts"))
+              return response
+                  .body(ResponseBody.create(null, -1, new okio.Buffer().write(bytes)))
+                  .build();
+            return response.body(ResponseBody.create(null, bytes)).build();
+          }
           if (path.equals("/budget.m3u8")
               || path.equals("/parallel.m3u8")
               || path.equals("/pressure.m3u8")) {
@@ -123,6 +143,25 @@ public final class Router {
                 .body(ResponseBody.create(null, list.append("#EXT-X-ENDLIST\n").toString()))
                 .build();
           }
+          if (path.equals("/bigsecure.m3u8"))
+            return response
+                .body(
+                    ResponseBody.create(
+                        null,
+                        "#EXTM3U\n"
+                            + "#EXT-X-TARGETDURATION:7\n"
+                            + "#EXT-X-MEDIA-SEQUENCE:42\n"
+                            + "#EXT-X-KEY:METHOD=AES-128,URI=\"asset.key\"\n"
+                            + "#EXTINF:7,\n"
+                            + "bigsecure.ts\n"
+                            + "#EXT-X-ENDLIST\n"))
+                .build();
+          if (path.equals("/bigsecure.ts")) {
+            byte[] large = new byte[188 * 26000];
+            java.util.Arrays.fill(large, (byte) '!');
+            for (int i = 0; i < large.length; i += 188) large[i] = 71;
+            return response.body(ResponseBody.create(null, segment(large))).build();
+          }
           if (path.equals("/protected.m3u8"))
             return response
                 .body(
@@ -139,7 +178,7 @@ public final class Router {
           if (path.equals("/asset.key"))
             return response.body(ResponseBody.create(null, key)).build();
           if (path.equals("/fixture.ts"))
-            return response.body(ResponseBody.create(null, segment())).build();
+            return response.body(ResponseBody.create(null, segment(fixture()))).build();
           if (path.equals("/reject.m3u8")) response.code(404);
           if (path.equals("/index.m3u8")) {
             children.incrementAndGet();

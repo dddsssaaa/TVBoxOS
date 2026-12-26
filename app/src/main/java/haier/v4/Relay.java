@@ -9,8 +9,6 @@ import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.EOFException;
-import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -83,10 +81,9 @@ public final class Relay implements Runnable {
   private Item startup;
   private volatile Item focus;
   private volatile long sampledAt = -1000;
-  private final Context app;
+  private final SegmentStore store;
   private volatile boolean closed;
   private Track current;
-  private int frontSlots;
   private int id;
   private byte[] material;
   private String path;
@@ -136,7 +133,6 @@ public final class Relay implements Runnable {
   private static final Map<MediaPlayer, Relay> live = new WeakHashMap<>();
   private static final Pattern PARAM =
       Pattern.compile("(?:^|,)([A-Z0-9-]+)=(?:\"([^\"]*)\"|([^,]*))");
-  private final ArrayList<File> temps = new ArrayList<>();
   private final long epoch = System.nanoTime();
   private final Map<String, String> headers = new HashMap<>();
   private final Set<Call> calls = Collections.synchronizedSet(new HashSet<>());
@@ -232,6 +228,10 @@ public final class Relay implements Runnable {
     final Item item;
     final boolean required;
     int reserved;
+    SegmentStore.Entry disk;
+    int expected;
+    boolean diskTried;
+    final byte[] prefix = new byte[377];
     final ArrayList<byte[]> pieces;
     int refs;
     boolean retired;
@@ -245,7 +245,54 @@ public final class Relay implements Runnable {
 
     // Charge rounded allocations before reading the response. Unknown-length bodies
     // grow one block at a time. Never let a speculative load evict the current frame.
+    // Only the download worker switches backing. A failed spill leaves the
+    // original blocks intact so a small segment can still use the RAM path.
+    boolean spill() throws IOException {
+      if (diskTried || disk != null) return disk != null;
+      diskTried = true;
+      SegmentStore.Entry target;
+      try {
+        target = store.open(expected, required);
+      } catch (IOException e) {
+        log("disk unavailable " + brief(e));
+        return false;
+      }
+      if (target == null) return false;
+      try {
+        int left = size;
+        for (byte[] part : pieces) {
+          int n = Math.min(left, part.length);
+          target.append(part, n);
+          left -= n;
+        }
+        disk = target;
+        releaseMemory();
+        return true;
+      } catch (IOException failure) {
+        return false;
+      } finally {
+        if (disk == null) target.discard();
+      }
+    }
+
     void reserve(long bytes) throws IOException {
+      if (bytes > SegmentStore.MAX_FILE) throw new NoRoom();
+      if (disk != null || bytes <= reserved) return;
+      if (bytes > CAP
+          || (!required
+              && (bytes > 2L * BufferBudget.MIB || bytes - reserved + working > budget))) {
+        if (spill()) return;
+        if (bytes > CAP) throw new NoRoom();
+      }
+      try {
+        reserveMemory(bytes);
+      } catch (NoRoom e) {
+        if (!canWarm(item) && !required) throw e;
+        if (!spill()) throw e;
+      }
+    }
+
+    void reserveMemory(long bytes) throws IOException {
       if (bytes <= reserved) return;
       if (bytes > CAP) throw new IOException("segment size");
       int rounded = ((int) bytes + 16383) & ~16383;
@@ -278,10 +325,25 @@ public final class Relay implements Runnable {
     }
 
     void append(byte[] bytes, int count) throws IOException {
-      if (this.size + count > Relay.CAP) {
-        throw new IOException("segment size");
+      if (count == 0) return;
+      if (!required && !canWarm(item)) {
+        synchronized (sessionLock) {
+          if (closed || item.streaming != this || (focus != item && refs == 0)) throw new NoRoom();
+        }
       }
       reserve(this.size + count);
+      if (size < prefix.length)
+        System.arraycopy(bytes, 0, prefix, size, Math.min(count, prefix.length - size));
+      if (disk != null) {
+        try {
+          disk.append(bytes, count);
+        } catch (IOException failure) {
+          throw new NoRoom();
+        }
+        size += count;
+        if (item.track == null && expected > 0 && item.streaming == null) item.streaming = this;
+        return;
+      }
       int copied = 0;
       while (copied < count) {
         int offset = this.size % 16384;
@@ -298,6 +360,12 @@ public final class Relay implements Runnable {
     }
 
     void clear() {
+      if (disk != null) disk.discard();
+      wipe(prefix);
+      releaseMemory();
+    }
+
+    void releaseMemory() {
       Iterator<byte[]> it = this.pieces.iterator();
       while (it.hasNext()) {
         Relay.wipe(it.next());
@@ -314,11 +382,40 @@ public final class Relay implements Runnable {
       if (this.size < 564 || this.size % 188 != 0) {
         return false;
       }
-      byte[] bytes = this.pieces.get(0);
+      byte[] bytes = prefix;
       return bytes[0] == 71 && bytes[188] == 71 && bytes[376] == 71;
     }
 
     void play(OutputStream out, boolean head, String range) throws IOException {
+      if (disk != null) {
+        // Do not commit a status line until we have opened the file. Android
+        // may purge the app cache independently under storage pressure.
+        RandomAccessFile handle;
+        try {
+          handle = disk.reader();
+        } catch (IOException missing) {
+          throw new NoRoom();
+        }
+        try (RandomAccessFile file = handle) {
+          int length = item.track == null && expected > 0 ? expected : size;
+          Slice part = beginLocal(out, length, range, "video/mp2t");
+          if (part == null) return;
+          if (!head) {
+            file.seek(part.start);
+            byte[] buffer = new byte[16384];
+            long pos = part.start;
+            while (pos <= part.end) {
+              int n = disk.available(pos, (int) Math.min(buffer.length, part.end - pos + 1));
+              file.readFully(buffer, 0, n);
+              out.write(buffer, 0, n);
+              pos += n;
+            }
+          }
+          out.flush();
+          log("disk served seq=" + item.number + " bytes=" + part.length());
+        }
+        return;
+      }
       Slice slice = beginLocal(out, size, range, "video/mp2t");
       if (slice == null) return;
       if (!head) {
@@ -334,7 +431,7 @@ public final class Relay implements Runnable {
   }
 
   private static class Item {
-    volatile File cached;
+    volatile Frames streaming;
     long cachedAt;
     volatile boolean encrypted;
     boolean front;
@@ -345,7 +442,6 @@ public final class Relay implements Runnable {
     boolean scheduled;
     boolean vodSegment;
     int duration;
-    volatile boolean skip;
     Track track;
     final HttpUrl url;
     byte[] vod;
@@ -400,7 +496,7 @@ public final class Relay implements Runnable {
   }
 
   private Relay(HttpUrl httpUrl, Map<String, String> map, Context context) {
-    this.app = context;
+    store = new SegmentStore(context.getCacheDir());
     memory = new BufferBudget(context);
     preload.allowCoreThreadTimeOut(true);
     this.root = httpUrl;
@@ -432,6 +528,16 @@ public final class Relay implements Runnable {
   // Lock order: item, then sessionLock. Never wait for network I/O while
   // holding sessionLock. A requested segment can reuse an in-progress warmup.
   private Frames acquire(Item item, boolean retain) throws Exception {
+    if (retain && item.track == null) {
+      synchronized (sessionLock) {
+        Frames filling = item.streaming;
+        if (filling != null && !filling.retired && !closed) {
+          filling.refs++;
+          log("disk streaming seq=" + item.number);
+          return filling;
+        }
+      }
+    }
     synchronized (item) {
       synchronized (sessionLock) {
         if (closed) throw new IOException("closed");
@@ -440,7 +546,7 @@ public final class Relay implements Runnable {
           if (retain) cached.refs++;
           return cached;
         }
-        if (!retain && (!wanted.contains(item) || working >= budget)) return null;
+        if (!retain && !wanted.contains(item)) return null;
         if (retain && item.track == null) return null; // stream a plain miss
       }
       slots.acquire();
@@ -449,13 +555,15 @@ public final class Relay implements Runnable {
         if (!retain && !canWarm(item)) return null;
         Frames loaded = loadFrames(item, retain);
         synchronized (sessionLock) {
+          item.streaming = null;
           if (closed || (!retain && !wanted.contains(item))) {
-            loaded.clear();
+            retire(loaded);
             if (closed) throw new IOException("closed");
             return null;
           }
           if (retain) loaded.refs++;
-          if (wanted.contains(item) && working <= budget) window.put(item, loaded);
+          if (wanted.contains(item) && (loaded.disk != null || working <= budget))
+            window.put(item, loaded);
           else retire(loaded);
           return loaded;
         }
@@ -470,7 +578,8 @@ public final class Relay implements Runnable {
     Iterator<Map.Entry<Item, Frames>> it = window.entrySet().iterator();
     while (it.hasNext()) {
       Map.Entry<Item, Frames> e = it.next();
-      if (!wanted.contains(e.getKey()) || (working > limit && (force || e.getKey() != focus))) {
+      if (!wanted.contains(e.getKey())
+          || (e.getValue().disk == null && working > limit && (force || e.getKey() != focus))) {
         it.remove();
         retire(e.getValue());
       }
@@ -483,6 +592,7 @@ public final class Relay implements Runnable {
     if (closed || !first.vodSegment) return;
     long now = ms();
     int sample = now - sampledAt >= 900 ? memory.sample() : -1;
+    boolean lowDisk = sample >= 0 && store.low();
     synchronized (sessionLock) {
       if (closed) return;
       if (sample >= 0) {
@@ -497,6 +607,20 @@ public final class Relay implements Runnable {
       Item next = first;
       for (int i = 0; next != null && i <= ahead && budget > 0; i++, next = next.next) {
         wanted.add(next);
+      }
+      // Keep a ready disk hit for the current request even after RAM prefetch stops.
+      if (budget == 0
+          && (first.streaming != null
+              || (window.containsKey(first) && window.get(first).disk != null))) wanted.add(first);
+      if (lowDisk) {
+        Iterator<Frames> files = window.values().iterator();
+        while (files.hasNext()) {
+          Frames old = files.next();
+          if (old.disk != null) {
+            files.remove();
+            retire(old);
+          }
+        }
       }
       trim(budget, false);
       if (opening) startup = budget > 0 ? first : null;
@@ -520,7 +644,7 @@ public final class Relay implements Runnable {
       while (!closed && budget > 0 && first == startup) {
         millis = 0;
         Item t = first;
-        while (t != null && wanted.contains(t) && (window.containsKey(t) || t.cached != null)) {
+        while (t != null && wanted.contains(t) && window.containsKey(t)) {
           millis += t.duration;
           t = t.next;
         }
@@ -543,11 +667,7 @@ public final class Relay implements Runnable {
   }
 
   private void schedule(final Item item) {
-    if (item.scheduled
-        || item.cached != null
-        || item.skip
-        || window.containsKey(item)
-        || (working >= budget && !(item.front && item.track == null))) return;
+    if (item.scheduled || budget <= 0 || window.containsKey(item)) return;
     item.scheduled = true;
     try {
       preload.execute(
@@ -555,8 +675,7 @@ public final class Relay implements Runnable {
             public void run() {
               try {
                 if (!canWarm(item)) return;
-                if (item.front && item.track == null) prime(item);
-                else acquire(item, false);
+                acquire(item, false);
               } catch (NoRoom ignored) {
                 // Normal on a large segment or memory pressure. Demand loading wins.
               } catch (Exception e) {
@@ -725,7 +844,7 @@ public final class Relay implements Runnable {
             item.kind == SEG && !head && (range == null || range.equals("bytes=0-"));
         String name = route.substring(this.path.length());
         if (startOfSegment) plan(item, false);
-        if (item.track != null || (item.vodSegment && !item.front)) {
+        if (item.track != null || item.vodSegment) {
           if (servePrepared(item, head, range, out)) return;
         }
         if (item.kind == HLS_KEY) {
@@ -749,26 +868,6 @@ public final class Relay implements Runnable {
             if (!closed) log("player closed playlist request");
           }
           return;
-        }
-        if (item.front) {
-          File front = null;
-          try {
-            front = prime(item);
-          } catch (IOException e3) {
-            log("front retry " + brief(e3));
-          }
-          if (front != null) {
-            try {
-              serveFront(front, out, range, head, name);
-              return;
-            } catch (IOException e4) {
-              if (this.closed) {
-                return;
-              }
-              log("player closed " + name + " retained");
-              return;
-            }
-          }
         }
         Fetch fetch = new Fetch();
         boolean replied = false;
@@ -915,10 +1014,7 @@ public final class Relay implements Runnable {
     String name = id++ + ".ts";
     item = new Item(base, SEG);
     item.relative = relative;
-    if (front && this.frontSlots < 2) {
-      item.front = true;
-      this.frontSlots++;
-    }
+    item.front = front;
     this.routes.put(this.path + name, item);
     output.append(name).append('\n');
     return item;
@@ -939,17 +1035,18 @@ public final class Relay implements Runnable {
         throw new IOException();
       }
       long expected = response.body().contentLength();
-      if (expected > (cipher == null ? CAP : CAP + 16)) {
-        log("HLS segment exceeds 4 MiB");
-        throw new IOException();
-      }
+      int limit = SegmentStore.MAX_FILE + (cipher == null ? 0 : 16);
+      if (expected > limit) throw new NoRoom();
       InputStream input = response.body().byteStream();
-      if (expected > 0) frames.reserve(Math.min(expected, CAP));
+      if (expected > 0) {
+        frames.expected = (int) Math.min(expected, SegmentStore.MAX_FILE);
+        frames.reserve(frames.expected);
+      }
       int total = 0;
       while (!this.closed && (n = input.read(inputBytes)) != -1) {
         int next = total + n;
-        if (next > 4194320) {
-          throw new IOException();
+        if (next > limit) {
+          throw new NoRoom();
         }
         if (cipher == null) frames.append(inputBytes, n);
         else frames.append(outputBytes, cipher.update(inputBytes, 0, n, outputBytes, 0));
@@ -963,6 +1060,14 @@ public final class Relay implements Runnable {
         log("HLS expected MPEG-TS");
         throw new IOException();
       }
+      if (frames.disk != null) {
+        try {
+          frames.disk.finish();
+        } catch (IOException failed) {
+          throw new NoRoom();
+        }
+        log("disk ready seq=" + item.number + " bytes=" + frames.size + " ms=" + (ms() - start));
+      }
       if (item.front || item.number % 30 == 0) {
         log("TS ready seq=" + item.number + " bytes=" + frames.size + " ms=" + (ms() - start));
       }
@@ -971,6 +1076,9 @@ public final class Relay implements Runnable {
       fetch.close();
       return frames;
     } catch (Throwable th) {
+      synchronized (sessionLock) {
+        item.streaming = null;
+      }
       frames.clear();
       wipe(inputBytes);
       wipe(outputBytes);
@@ -1376,60 +1484,6 @@ public final class Relay implements Runnable {
     return out.toString().getBytes("UTF-8");
   }
 
-  // Only the first two small segments of each session can occupy disk cache.
-  private File prime(Item item) throws IOException {
-    synchronized (item) {
-      if (item.track != null || closed || item.skip) return null;
-      if (item.cached != null && item.cached.isFile()) return item.cached;
-      long started = ms();
-      Fetch fetch = new Fetch();
-      File candidate = null;
-      try {
-        Response response = fetch.open(item.resolve(), null);
-        long expected = response.body().contentLength();
-        File cacheDir = app.getCacheDir();
-        if (response.code() != 200
-            || expected > CAP
-            || cacheDir == null
-            || cacheDir.getUsableSpace() < 12582912L) {
-          item.skip = true;
-          return null;
-        }
-        candidate = File.createTempFile("tv43-", ".ts", cacheDir);
-        FileOutputStream file = new FileOutputStream(candidate);
-        int total = 0;
-        try {
-          byte[] buf = new byte[16384];
-          InputStream input = response.body().byteStream();
-          int n;
-          while (!closed && (n = input.read(buf)) != -1) {
-            if (total + n > CAP) {
-              item.skip = true;
-              return null;
-            }
-            file.write(buf, 0, n);
-            total += n;
-          }
-        } finally {
-          file.close();
-        }
-        if (closed || total == 0 || (expected >= 0 && expected != total)) {
-          throw new IOException("incomplete");
-        }
-        synchronized (temps) {
-          if (closed) return null;
-          temps.add(candidate);
-          item.cached = candidate;
-          log("front ready bytes=" + total + " ms=" + (ms() - started));
-          return candidate;
-        }
-      } finally {
-        if (candidate != null && candidate != item.cached) candidate.delete();
-        fetch.close();
-      }
-    }
-  }
-
   private static String readLine(InputStream inputStream) throws IOException {
     StringBuilder sb = new StringBuilder();
     while (sb.length() < 4096) {
@@ -1472,40 +1526,6 @@ public final class Relay implements Runnable {
     }
   }
 
-  private void serveFront(File file, OutputStream out, String range, boolean head, String name)
-      throws IOException {
-    RandomAccessFile input = new RandomAccessFile(file, "r");
-    try {
-      long length = input.length();
-      Slice slice = beginLocal(out, length, range, "video/mp2t");
-      if (slice == null) return;
-      log(
-          "local "
-              + name
-              + " "
-              + slice.start
-              + "-"
-              + slice.end
-              + "/"
-              + length
-              + (head ? " HEAD" : ""));
-      if (!head) {
-        input.seek(slice.start);
-        long remaining = slice.length();
-        byte[] buf = new byte[16384];
-        while (remaining > 0) {
-          int n = input.read(buf, 0, (int) Math.min(remaining, buf.length));
-          if (n < 0) throw new EOFException();
-          out.write(buf, 0, n);
-          remaining -= n;
-        }
-      }
-      out.flush();
-    } finally {
-      input.close();
-    }
-  }
-
   private boolean servePrepared(Item item, boolean head, String range, OutputStream out)
       throws IOException {
     Frames frames;
@@ -1516,6 +1536,12 @@ public final class Relay implements Runnable {
     } catch (Exception e) {
       if (!closed) log("HLS input failed seq=" + item.number + " " + brief(e));
       if (item.track == null) return false;
+      if (e instanceof NoRoom && !closed) {
+        // A cache limit is not a playback limit. Send a full response when a range
+        // cannot be resolved without storing the complete decoded segment.
+        streamUncached(item, out, head);
+        return true;
+      }
       fail(out, 502);
       return true;
     }
@@ -1534,6 +1560,15 @@ public final class Relay implements Runnable {
         served = item.number;
         tailDelivered = item.next == null;
       }
+    } catch (NoRoom missing) {
+      synchronized (sessionLock) {
+        if (window.get(item) == frames) {
+          window.remove(item);
+          retire(frames);
+        }
+      }
+      if (item.track == null) return false;
+      if (!closed) streamUncached(item, out, head);
     } catch (IOException e) {
       if (!closed) log("player closed TS seq=" + item.number);
     } finally {
@@ -1542,6 +1577,39 @@ public final class Relay implements Runnable {
       }
     }
     return true;
+  }
+
+  private void streamUncached(Item item, OutputStream out, boolean head) throws IOException {
+    Fetch fetch = new Fetch();
+    boolean replied = false;
+    byte[] input = new byte[16384], output = new byte[16448];
+    try {
+      Cipher cipher = mediaCipher(item);
+      Response res = fetch.open(item.resolve(), null);
+      if (res.code() != 200) throw new IOException("upstream");
+      InputStream src = res.body().byteStream();
+      header(out, 200, "video/mp2t", -1, null);
+      replied = true;
+      if (!head) {
+        int n;
+        while (!closed && (n = src.read(input)) != -1)
+          out.write(output, 0, cipher.update(input, 0, n, output, 0));
+        if (!closed) {
+          out.write(output, 0, cipher.doFinal(output, 0));
+          served = item.number;
+          tailDelivered = item.next == null;
+          lastResponseNs = System.nanoTime();
+        }
+      }
+      out.flush();
+    } catch (Exception failure) {
+      if (!closed) log("direct stream " + brief(failure));
+      if (!replied) fail(out, 502);
+    } finally {
+      wipe(input);
+      wipe(output);
+      fetch.close();
+    }
   }
 
   private byte[] sessionMaterial(Track track) throws IOException {
@@ -1597,13 +1665,7 @@ public final class Relay implements Runnable {
     this.ready.countDown();
     this.preload.shutdownNow();
     closeWindow();
-    synchronized (this.temps) {
-      Iterator<File> it = this.temps.iterator();
-      while (it.hasNext()) {
-        it.next().delete();
-      }
-      this.temps.clear();
-    }
+    store.close();
     try {
       if (this.server != null) {
         this.server.close();

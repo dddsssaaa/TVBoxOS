@@ -93,6 +93,42 @@ public class Smoke {
       URL mp4 = start(player, "sample.mp4");
       check(get(mp4, "GET", null, 200).equals("0123456789"));
       check(get(mp4, "GET", "bytes=2-4", 206).equals("234"));
+      haier.v4.DiskProbe.exercise(dir);
+      for (String file : new String[] {"large.m3u8", "unknown.m3u8"}) {
+        URL src = start(player, file);
+        String[] items = get(src, "GET", null, 200).split("\n");
+        check(dir.list().length == 1);
+        URL firstItem = new URL(src, items[3]);
+        check(get(firstItem, "GET", "bytes=4194304-4194307", 206).equals("zzzz"));
+        check(get(firstItem, "GET", "bytes=-2", 206).equals("zz"));
+        check(get(firstItem, "HEAD", null, 200).isEmpty());
+        check(get(firstItem, "GET", null, 200).length() == 5242880);
+        check(get(new URL(src, items[5]), "GET", null, 200).length() == 10);
+        check(dir.list().length == 0);
+      }
+      Context fullDisk =
+          new Context() {
+            public File getCacheDir() {
+              return new File("test-cache") {
+                public long getUsableSpace() {
+                  return 300L * 1024 * 1024;
+                }
+              };
+            }
+          };
+      Relay.attach(player, fullDisk, Uri.parse("https://origin.invalid/large.m3u8"), null);
+      URL fallback = new URL(player.url);
+      String uri = get(fallback, "GET", null, 200).split("\n")[3];
+      check(get(new URL(fallback, uri), "GET", null, 200).length() == 5242880);
+      check(dir.list().length == 0);
+      URL bigSecure = start(player, "bigsecure.m3u8");
+      String bigPart = get(bigSecure, "GET", null, 200).split("\n")[4];
+      check(get(new URL(bigSecure, bigPart), "GET", "bytes=187-189", 206).equals("!G!"));
+      Relay.attach(player, fullDisk, Uri.parse("https://origin.invalid/bigsecure.m3u8"), null);
+      URL raw = new URL(player.url);
+      String rawPart = get(raw, "GET", null, 200).split("\n")[4];
+      check(get(new URL(raw, rawPart), "GET", null, 200).length() == 188 * 26000);
+      check(dir.list().length == 0);
       openingChecks(player);
       URL m = start(player, "master.m3u8");
       String list = get(m, "GET", null, 200);

@@ -46,6 +46,7 @@ public class App extends MultiDexApplication {
         super.onCreate();
         instance = this;
         if (com.github.tvbox.osc.BuildConfig.HAIER) haier.diag.Trace.install(this);
+        if (com.github.tvbox.osc.BuildConfig.HAIER) haier.v4.SegmentStore.cleanup(getCacheDir());
         initParams();
         // Enable TLS v1.1-v1.3 for Android 4.0-9.0
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
