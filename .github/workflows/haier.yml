@@ -150,7 +150,7 @@ jobs:
           {
             echo "下载 **[$apk]($repo/releases/download/$tag/$apk)** 即可安装，无需解压或重新签名。"
             echo
-            echo "适用于海尔 Android 4.0 电视。可覆盖安装同签名的海尔诊断版，与原版 TVBox 共存。请自行配置合法片源。"
+            echo "适用于海尔 Android 4.0 电视。桌面名称为「TVBox 海尔版」，可直接覆盖安装同签名的「TVBox 诊断」或「TVBox 海尔版」。请自行配置合法片源。"
             echo
             echo "包名为 com.github.tvbox.haierdiag，已通过 Android API 14 和 15 签名验证。"
             echo

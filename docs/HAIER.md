@@ -48,7 +48,7 @@ apksigner verify --min-sdk-version 14 --verbose Haier.apk
 adb install -r Haier.apk
 ```
 
-包名 `com.github.tvbox.haierdiag`，可与 `com.github.tvbox.osc` 共存。覆盖诊断版需要签名一致。保留原有设置，首次运行默认读取 `clan://localhost/TVBox/tvbox-haier-direct-4.json`，也可在设置中选择自己的合法配置。仓库未附个人配置、历史、诊断会话或海尔签名密钥。
+桌面名称为「TVBox 海尔版」，沿用「TVBox 诊断」的包名 `com.github.tvbox.haierdiag` 和签名，覆盖安装可保留原有设置。与原版 `com.github.tvbox.osc` 相互独立。首次运行默认读取 `clan://localhost/TVBox/tvbox-haier-direct-4.json`，也可在设置中选择自己的合法配置。仓库未附个人配置、历史、诊断会话或海尔签名密钥。
 
 ## 实机验证
 
