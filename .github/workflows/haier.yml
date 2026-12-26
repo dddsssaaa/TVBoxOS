@@ -8,7 +8,8 @@ permissions:
   contents: read
 concurrency:
   group: haier-${{ github.ref }}
-  cancel-in-progress: true
+  # Let a build finish publishing before starting the next one.
+  cancel-in-progress: false
 jobs:
   legacy:
     runs-on: ubuntu-24.04
@@ -45,6 +46,8 @@ jobs:
     needs: legacy
     if: github.repository == 'dddsssaaa/TVBoxOS' && github.ref == 'refs/heads/haier-api15'
     environment: haier-signing
+    outputs:
+      apk_sha256: ${{ steps.verify.outputs.apk_sha256 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Fresh runner, no source checkout, Gradle or project scripts with signing access.
@@ -87,6 +90,7 @@ jobs:
             --v1-signing-enabled true --v4-signing-enabled false \
             --out dist/TVBox-Haier-signed.apk aligned.apk
       - name: Verify signature, old Android support and alignment
+        id: verify
         shell: bash
         run: |
           set -euo pipefail
@@ -104,9 +108,74 @@ jobs:
           echo "$cert" > certificate-sha256.txt
           echo "$GITHUB_SHA" > commit.txt
           sha256sum "$apk" | tee SHA256SUMS
+          echo "apk_sha256=$(cut -d ' ' -f1 SHA256SUMS)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: haier-api15-signed
           path: dist/
           retention-days: 14
           if-no-files-found: error
+
+  release:
+    needs: sign
+    if: github.repository == 'dddsssaaa/TVBoxOS' && github.ref == 'refs/heads/haier-api15' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: haier-api15-signed
+          path: signed
+      - name: Check signed build and prepare release notes
+        shell: bash
+        working-directory: signed
+        env:
+          EXPECTED_SHA256: ${{ needs.sign.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          apk=TVBox-Haier-signed.apk
+          test "$(cat commit.txt)" = "$GITHUB_SHA"
+          test -f "$apk" && test ! -L "$apk"
+          test "$(sha256sum "$apk")" = "$EXPECTED_SHA256  $apk"
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$apk" > SHA256SUMS
+          version=$(awk -F"'" '/^package: / {print $6; exit}' badging.txt)
+          [[ "$version" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]
+          build="$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          tag="haier-$version-build-$build"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "TITLE=TVBox 海尔版 $version · 构建 $build" >> "$GITHUB_ENV"
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          {
+            echo "下载 **[$apk]($repo/releases/download/$tag/$apk)** 即可安装，无需解压或重新签名。"
+            echo
+            echo "适用于海尔 Android 4.0 电视。可覆盖安装同签名的海尔诊断版，与原版 TVBox 共存。请自行配置合法片源。"
+            echo
+            echo "包名为 com.github.tvbox.haierdiag，已通过 Android API 14 和 15 签名验证。"
+            echo
+            echo "[源码提交]($repo/commit/$GITHUB_SHA) · [构建记录]($repo/actions/runs/$GITHUB_RUN_ID)"
+            echo
+            echo "APK SHA-256"
+            echo
+            echo "    $EXPECTED_SHA256"
+          } > "$RUNNER_TEMP/release.md"
+      - name: Publish signed APK and checksum
+        shell: bash
+        working-directory: signed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A retry of an older workflow must not replace a newer download.
+          latest=true
+          newest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            awk -F '-build-' '/^haier-.*-build-[0-9]+[.][0-9]+$/ {split($NF, n, "[.]"); if (n[1]+0 > m) m=n[1]+0} END {print m+0}')
+          if (( newest > GITHUB_RUN_NUMBER )); then
+            latest=false
+          fi
+          gh release create "$TAG" TVBox-Haier-signed.apk SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest="$latest" \
+            --title "$TITLE" --notes-file "$RUNNER_TEMP/release.md"
+          echo "[下载已签名 APK]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/TVBox-Haier-signed.apk)" >> "$GITHUB_STEP_SUMMARY"

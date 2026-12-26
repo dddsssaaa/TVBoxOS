@@ -1,5 +1,7 @@
 # TVBox 海尔适配版 V4.51-src
 
+[直接下载最新版 APK](https://github.com/dddsssaaa/TVBoxOS/releases/latest/download/TVBox-Haier-signed.apk) · [历史版本](https://github.com/dddsssaaa/TVBoxOS/releases)
+
 [源码改动、GitHub Actions 打包、签名和电视验证](docs/HAIER.md) · [查看构建记录](https://github.com/dddsssaaa/TVBoxOS/actions)
 
 ---

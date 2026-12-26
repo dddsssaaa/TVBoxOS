@@ -15,10 +15,13 @@
 
 ## 打包和安装
 
-在 `haier-api15` 分支推送代码会触发 [Haier API 15](../.github/workflows/haier.yml)。仅改 Markdown 跳过构建。等待 legacy 和 sign 都通过，下载 **`haier-api15-signed`**，解压后运行以下命令。签名包保留 14 天。构建中间文件 `haier-build-input` 只保留 1 天，无法直接安装。
+**[下载最新签名 APK](https://github.com/dddsssaaa/TVBoxOS/releases/latest/download/TVBox-Haier-signed.apk)** · [查看历史版本和校验值](https://github.com/dddsssaaa/TVBoxOS/releases)
+
+直接下载 `TVBox-Haier-signed.apk` 即可安装。在 `haier-api15` 分支推送代码会触发 [Haier API 15](../.github/workflows/haier.yml)，仅修改 Markdown 会跳过构建。编译、测试和验签通过后，独立的 release 任务复核提交和 APK 的 SHA-256，发布 APK 和 SHA256SUMS。发布标签包含应用版本、构建序号和重跑次数。每次发布保留独立版本，重跑旧构建不会替换更新构建的下载链接。
+
+GitHub Releases 上的附件独立于 Actions 临时产物保存。`haier-api15-signed` 构建归档保留 14 天，`haier-build-input` 是未签名的中间文件。需要用 ADB 安装时，将同一版本的 APK 与 SHA256SUMS 下载到同一目录后运行下列命令。
 
 ```sh
-cat commit.txt
 shasum -a 256 -c SHA256SUMS
 apksigner verify --min-sdk-version 14 --verbose --print-certs TVBox-Haier-signed.apk
 adb install -r TVBox-Haier-signed.apk
