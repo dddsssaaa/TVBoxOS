@@ -1,0 +1,70 @@
+# 海尔 Android 4.0.4 播放适配 · V4.51-src
+
+[海尔分支](https://github.com/dddsssaaa/TVBoxOS/tree/haier-api15) · [构建记录](https://github.com/dddsssaaa/TVBoxOS/actions) · [上游基线](https://github.com/rbqvq/TVBoxOS/tree/3c6b948573fb3a9f35af8997e59065b1c500da07)
+
+本分支把此前在 Legacy APK 上验证的改动移植回 Java 工程。保留上游历史，可用 `git diff 3c6b948...haier-api15` 查看差异。原始 Legacy APK 样本 SHA-256 为 `044b8a2fd69af1f9bb2401ec6278f9352256340dfd3ad1a25db2357252ee8dd0`。该哈希用于辨认样本，无法仅凭它确认当时的编译提交。
+
+## 改动位置
+
+- V1 至 V3.1 的兼容性和解码排查保留了 API 15 适配与 IJK 备用设置。主路径使用电视系统播放器，API 16 以下跳过音轨查询，避免进入详情页时崩溃。
+- V4 至 V4.3 的电视内 HLS 中转见 [Relay.java](../app/src/main/java/haier/v4/Relay.java)。根据此前修改版中的自有类反编译结果和 smali 恢复了 Java 实现，接入 [HaierPlayer](../app/src/main/java/haier/v4/HaierPlayer.java)。历史试验包、反编译出的第三方库和整份 smali 目录没有纳入本分支。
+- V4.43 保留详情页小窗自动播放、SurfaceView 和全屏切换。入口在 PlayerHelper、DetailActivity、PlayFragment 和 PlayActivity。
+- V4.50 至 V4.51 的选线、页面解析和验证见 [routes](../app/src/main/java/haier/routes)。支持无指定外部解析器的类型 0/1 接口。优先记住同集播放进度已推进的线路，其次优先直链。手选网页线路时先检查页面中的媒体地址，无法确认时保留原网页流程。
+- 起播失败后先找同站未试过的同集直链，再查最多三个可搜索的 HTTPS JSON 站点，最后尝试剩余可用网页。跨站要求规范化片名、年份和集数匹配，并核对导演或至少两名演员。不会按固定站名轮换。已确认正常播放后的中途卡顿不触发这一轮自动换线。
+- [诊断代码](../app/src/main/java/haier/diag) 和 [测试工具](../tools) 独立存放。海尔网络模块使用 [curl 提供的 Mozilla CA 快照](https://curl.se/docs/caextract.html)（2026-12-03），更新时请核对来源和摘要。
+
+## 打包和安装
+
+在 `haier-api15` 分支推送代码会触发 [Haier API 15](../.github/workflows/haier.yml)。仅改 Markdown 跳过构建。下载 `haier-api15-unsigned`，解压后检查 commit.txt、SHA256SUMS 和 badging.txt。Actions 产物保留 14 天，长期存档以 Git 提交为准。
+
+本机使用 JDK 17、Gradle 7.3.3、Android SDK 33 和 Build Tools 30.0.3。在仓库根目录执行以下命令。
+
+```sh
+gradle --console plain -PhaierOnly haierRelaySmoke :app:testLegacyDebugUnitTest :app:assembleLegacyRelease
+```
+
+APK 位于 `app/build/outputs/apk/legacy/release/`。测试用的 Android 替身仅在独立 JVM 测试中使用。测试覆盖播放列表、范围请求、分段缓存、标准 HLS 读取、同集匹配和网页解析，不需要真实片源。
+
+在解压目录内用本机密钥签名。把 Android Build Tools 加入 PATH，设置 KEYSTORE 指向自己的密钥库，由 apksigner 交互读取密码。旧电视需要 v1 签名。
+
+```sh
+shasum -a 256 -c SHA256SUMS
+zipalign -f 4 TVBox-Haier-unsigned.apk aligned.apk
+apksigner sign --ks "$KEYSTORE" --v1-signing-enabled true --out Haier.apk aligned.apk
+apksigner verify --min-sdk-version 14 --verbose Haier.apk
+adb install -r Haier.apk
+```
+
+包名 `com.github.tvbox.haierdiag`，可与 `com.github.tvbox.osc` 共存。覆盖诊断版需要签名一致。保留原有设置，首次运行默认读取 `clan://localhost/TVBox/tvbox-haier-direct-4.json`，也可在设置中选择自己的合法配置。仓库未附个人配置、历史、诊断会话或海尔签名密钥。
+
+## 实机验证
+
+1. 通过 `adb logcat -v time HaierTrace:I HaierV4:I '*:S'` 观察起播。核对小窗、全屏、退出全屏和返回列表。结合视频尺寸、播放进度和实际画面判断，单独收到 prepared 不代表正常显示。
+2. 用同一部影片分别测试网页和直链，退出再进入检查选线记忆。用另一个站点确认能独立播放。
+3. 在测试设备上从根目录运行 `sh tools/routecheck/build.sh`，用同一个密钥签名 `build/routecheck/unsigned.apk` 并安装。该独立测试包在准备阶段调用一次播放失败回调，会中断当前播放。分别选多线路站点和单线路站点，观察 switch、lookup、matched 和 success 日志，确认实际播放画面。测试结束只移除测试包。
+
+```sh
+adb shell am instrument -w -e source "$SITE_KEY" -e id "$VIDEO_ID" com.github.tvbox.haierdiag.test45/.RouteCheck
+adb uninstall com.github.tvbox.haierdiag.test45
+```
+
+Release 只记录本地海尔诊断日志。可选的局域网调试仅在可信网络使用，在仓库根目录执行 `python3 tools/receiver.py "$HOST_IP" "$TV_IP"` 后构建 `:app:assembleLegacyDebug`。会话一小时有效，使用带随机令牌的明文 HTTP。调试 APK 包含临时会话，请勿分发。调试包默认签名与本地正式签名不同，切勿为此清除现有安装数据。
+
+## V4.51-src 构建记录
+
+[Actions 运行 51920774932](https://github.com/dddsssaaa/TVBoxOS/actions/runs/51920774932) 对应 [fec98e9](https://github.com/dddsssaaa/TVBoxOS/commit/fec98e953066e81cc79493831d8499dd979cfa04)。本机同一份源码的独立测试共通过 57 项中转检查、23 项选线检查和 13 项页面解析检查。该次 Actions 未签名 APK 的 SHA-256 为 `731f519e7ff5bb956702bc308c7d65c0a58d994621894430a9cb03537a4c4981`。签名后摘要会改变。
+
+### Android 4.0.4 实机回归
+
+在 API 15 上用本机签名的 Actions 产物覆盖升级，保留原诊断版数据。首次启动等待命令超时，随后进入首页。用同一部电影做了下列检查。
+
+| 场景 | 观察结果 |
+|---|---|
+| 首页普通搜索 | 推荐卡片进入搜索，得到两个站点的同名结果。详情页的快速搜索在本次配置中关闭，未改动站点开关 |
+| 历史记录和详情 | 记录保留，能打开详情，读到之前记住的网页线路。系统播放器跳过低版本不支持的音轨查询 |
+| 网页与直链 | 天堂 dytt 解析后交给原生播放器，360zy 直链可播。两者均有进度推进及可见画面 |
+| 小窗与全屏 | 合成器输入完整 1920×1080，预览区 470×264，全屏覆盖 1280×720 界面。返回后恢复预览 |
+| 同站换线 | 模拟 dytt 起播失败，自动切换到 dyttm3u8。约 14 秒后进度推进，后续截图有画面 |
+| 跨站换线 | 模拟 360zy 起播失败，匹配到巨量 jlm3u8。进度推进，后续截图看到了片头和正片。详情来源保留 360，实际线路在下方标出 |
+
+两次模拟只触发起播失败回调，备用线路的查询、选择和播放均走应用实际流程。部分起播初期的截图为黑屏。本轮没有验收声音、音画同步、长时间播放、所有线路耗尽和连续剧连播。站点可用性随时间和网络变化。

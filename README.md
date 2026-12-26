@@ -1,3 +1,9 @@
+# TVBox 海尔适配版 V4.51-src
+
+[源码改动、GitHub Actions 打包、签名和电视验证](docs/HAIER.md) · [查看构建记录](https://github.com/dddsssaaa/TVBoxOS/actions)
+
+---
+
 <<<<<<<<<<<<<<json接口示例>>>>>>>>>>>>>
 # TVBox
 
