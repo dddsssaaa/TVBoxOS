@@ -15,7 +15,18 @@
 
 ## 打包和安装
 
-在 `haier-api15` 分支推送代码会触发 [Haier API 15](../.github/workflows/haier.yml)。仅改 Markdown 跳过构建。下载 `haier-api15-unsigned`，解压后检查 commit.txt、SHA256SUMS 和 badging.txt。Actions 产物保留 14 天，长期存档以 Git 提交为准。
+在 `haier-api15` 分支推送代码会触发 [Haier API 15](../.github/workflows/haier.yml)。仅改 Markdown 跳过构建。等待 legacy 和 sign 都通过，下载 **`haier-api15-signed`**，解压后运行以下命令。签名包保留 14 天。构建中间文件 `haier-build-input` 只保留 1 天，无法直接安装。
+
+```sh
+cat commit.txt
+shasum -a 256 -c SHA256SUMS
+apksigner verify --min-sdk-version 14 --verbose --print-certs TVBox-Haier-signed.apk
+adb install -r TVBox-Haier-signed.apk
+```
+
+独立签名任务仅在本仓库的 haier-api15 分支运行。GitHub 环境 `haier-signing` 只允许该分支。环境密钥 `HAIER_KEYSTORE_BASE64` 保存 PKCS12 的 Base64，`HAIER_KEYSTORE_PASSWORD` 保存密码。签名步骤使用临时文件，退出时删除。工作流会检查包名、最低版本、对齐、v1 签名和证书 SHA-256。证书指纹应为 `68c4562a5eda4efda5a9a6dfcea0c35c17226854dfafaeb9b479f7c9c39650c6`。只有可信人员应能向该分支推送或修改签名工作流。保留独立的本机备份，勿把密钥或密码提交到仓库。
+
+### 本机备用构建
 
 本机使用 JDK 17、Gradle 7.3.3、Android SDK 33 和 Build Tools 30.0.3。在仓库根目录执行以下命令。
 
@@ -25,10 +36,9 @@ gradle --console plain -PhaierOnly haierRelaySmoke :app:testLegacyDebugUnitTest 
 
 APK 位于 `app/build/outputs/apk/legacy/release/`。测试用的 Android 替身仅在独立 JVM 测试中使用。测试覆盖播放列表、范围请求、分段缓存、标准 HLS 读取、同集匹配和网页解析，不需要真实片源。
 
-在解压目录内用本机密钥签名。把 Android Build Tools 加入 PATH，设置 KEYSTORE 指向自己的密钥库，由 apksigner 交互读取密码。旧电视需要 v1 签名。
+如需手动签名，将本地构建的 APK 复制为 TVBox-Haier-unsigned.apk。把 Android Build Tools 加入 PATH，设置 KEYSTORE 指向自己的密钥库，由 apksigner 交互读取密码。旧电视需要 v1 签名。
 
 ```sh
-shasum -a 256 -c SHA256SUMS
 zipalign -f 4 TVBox-Haier-unsigned.apk aligned.apk
 apksigner sign --ks "$KEYSTORE" --v1-signing-enabled true --out Haier.apk aligned.apk
 apksigner verify --min-sdk-version 14 --verbose Haier.apk

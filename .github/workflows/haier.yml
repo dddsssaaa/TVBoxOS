@@ -30,20 +30,75 @@ jobs:
           cache-read-only: false
       - name: Build Legacy from this checkout
         run: gradle --console plain --no-daemon -PhaierOnly haierRelaySmoke :app:testLegacyDebugUnitTest :app:assembleLegacyRelease
-      - name: Check unsigned build
+      - name: Stage the legacy APK
         run: |
-          mkdir dist
-          cp app/build/outputs/apk/legacy/release/*.apk dist/TVBox-Haier-unsigned.apk
-          cd dist
-          "$ANDROID_HOME/build-tools/30.0.3/aapt" dump badging TVBox-Haier-unsigned.apk > badging.txt
-          head -n 3 badging.txt
-          grep -q "package: name='com.github.tvbox.haierdiag'" badging.txt
-          grep -q "sdkVersion:'14'" badging.txt
-          echo "$GITHUB_SHA" > commit.txt
-          sha256sum TVBox-Haier-unsigned.apk > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+          mkdir staging
+          cp app/build/outputs/apk/legacy/release/*.apk staging/TVBox-Haier-unsigned.apk
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: haier-api15-unsigned
+          name: haier-build-input
+          path: staging/TVBox-Haier-unsigned.apk
+          retention-days: 1
+          if-no-files-found: error
+
+  sign:
+    needs: legacy
+    if: github.repository == 'dddsssaaa/TVBoxOS' && github.ref == 'refs/heads/haier-api15'
+    environment: haier-signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # Fresh runner, no source checkout, Gradle or project scripts with signing access.
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: haier-build-input
+          path: input
+      - name: Validate package and align APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | grep -E '/[0-9]+[.][0-9]+[.][0-9]+$' | sort -V | tail -1)
+          for tool in zipalign aapt apksigner; do test -x "$bt/$tool"; done
+          echo "BT=$bt" >> "$GITHUB_ENV"
+          mkdir dist
+          "$bt/zipalign" -f 4 input/TVBox-Haier-unsigned.apk aligned.apk
+          "$bt/aapt" dump badging aligned.apk > dist/badging.txt
+          grep -Fq "package: name='com.github.tvbox.haierdiag' " dist/badging.txt
+          grep -q "^sdkVersion:'14'" dist/badging.txt
+          head -n 3 dist/badging.txt
+      - name: Sign with the Haier certificate
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.HAIER_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.HAIER_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$KEYSTORE_B64" && test -n "$STORE_PASS" || { echo "Missing signing secrets"; exit 1; }
+          ks=$(mktemp "$RUNNER_TEMP/haier.XXXXXXXX")
+          trap 'rm -f -- "$ks"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$ks"
+          unset KEYSTORE_B64
+          "$BT/apksigner" sign --ks "$ks" --ks-type PKCS12 --ks-pass env:STORE_PASS \
+            --v1-signing-enabled true --v4-signing-enabled false \
+            --out dist/TVBox-Haier-signed.apk aligned.apk
+      - name: Verify signature, old Android support and alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          apk=TVBox-Haier-signed.apk
+          "$BT/zipalign" -c 4 "$apk"
+          "$BT/apksigner" verify --min-sdk-version 14 --verbose --print-certs "$apk" > "$RUNNER_TEMP/verify.txt"
+          grep -q '^Verified using v1 scheme .*: true$' "$RUNNER_TEMP/verify.txt"
+          cert=$(awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEMP/verify.txt")
+          test "$cert" = 68c4562a5eda4efda5a9a6dfcea0c35c17226854dfafaeb9b479f7c9c39650c6
+          echo "$cert" > certificate-sha256.txt
+          echo "$GITHUB_SHA" > commit.txt
+          sha256sum "$apk" | tee SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: haier-api15-signed
           path: dist/
           retention-days: 14
           if-no-files-found: error
