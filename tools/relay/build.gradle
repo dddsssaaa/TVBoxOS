@@ -1,0 +1,21 @@
+// Isolated JVM harness. Its fake Android classes must never enter the APK.
+configurations { relayHarness }
+dependencies { relayHarness 'com.squareup.okhttp3:okhttp:3.12.11' }
+
+def output = layout.buildDirectory.dir("haierRelay")
+tasks.register("compileHaierRelaySmoke", JavaCompile) {
+    source fileTree("tools/relay/test") { include "**/*.java" }
+    source file("app/src/main/java/haier/v4/Relay.java")
+    destinationDirectory.set(output)
+    options.encoding = "UTF-8"
+    sourceCompatibility = "11"
+    targetCompatibility = "11"
+    options.release.set(11)
+    classpath = configurations.relayHarness
+}
+tasks.register("haierRelaySmoke", JavaExec) {
+    dependsOn "compileHaierRelaySmoke"
+    mainClass.set("Smoke")
+    classpath = files(output) + configurations.relayHarness
+    workingDir = layout.buildDirectory.get().asFile
+}

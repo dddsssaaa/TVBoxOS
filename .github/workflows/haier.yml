@@ -2,6 +2,7 @@ name: Haier API 15
 on:
   push:
     branches: [haier-api15]
+    paths-ignore: ["**/*.md"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,7 +20,7 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-33 build-tools;30.0.3'
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -28,7 +29,7 @@ jobs:
           gradle-version: '7.3.3'
           cache-read-only: false
       - name: Build Legacy from this checkout
-        run: gradle --console plain --no-daemon -PhaierOnly :app:testLegacyDebugUnitTest :app:assembleLegacyRelease
+        run: gradle --console plain --no-daemon -PhaierOnly haierRelaySmoke :app:testLegacyDebugUnitTest :app:assembleLegacyRelease
       - name: Check unsigned build
         run: |
           mkdir dist

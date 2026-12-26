@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.github.tvbox.haierdiag.test45">
+    <uses-sdk android:minSdkVersion="14" android:targetSdkVersion="15"/>
+    <application android:label="TVBox 诊断选线测试"/>
+    <instrumentation android:name=".RouteCheck" android:targetPackage="com.github.tvbox.haierdiag"/>
+</manifest>

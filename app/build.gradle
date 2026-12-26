@@ -129,6 +129,11 @@ dependencies {
 
     implementation 'com.squareup.okhttp3:okhttp:3.12.11'
     annotationProcessor 'androidx.room:room-compiler:2.3.0'
+    // Room 2.3.0's bundled SQLite JDBC lacks a native macOS arm64 library.
+    // Only the host-side compiler needs this. Keep the Android runtime unchanged.
+    if (project.hasProperty('haierOnly')) {
+        annotationProcessor 'org.xerial:sqlite-jdbc:3.42.0.0'
+    }
     implementation 'androidx.room:room-runtime:2.3.0'
     implementation 'androidx.multidex:multidex:2.0.1'
     implementation 'com.squareup.okio:okio:2.8.0'

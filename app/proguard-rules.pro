@@ -227,3 +227,20 @@
 #-dontwarn com.undcover.freedom.pyramid.**
 #-keep public class com.chaquo.python.** { *; }
 #-dontwarn com.chaquo.python.**
+
+# Stable names for a separate, same-signature instrumentation APK (tools/routecheck).
+-keepclassmembers class com.github.tvbox.osc.ui.activity.DetailActivity {
+    *** playFragment;
+    *** vodInfo;
+}
+-keepclassmembers class com.github.tvbox.osc.bean.VodInfo {
+    java.lang.String id;
+    java.lang.String sourceKey;
+}
+-keepclassmembers class com.github.tvbox.osc.ui.fragment.PlayFragment {
+    *** mVideoView;
+    void errorWithRetry(java.lang.String,boolean);
+}
+-keepclassmembers class xyz.doikki.videoplayer.player.VideoView {
+    public int getCurrentPlayState();
+}

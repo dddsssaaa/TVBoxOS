@@ -107,3 +107,4 @@ output-metadata.json
 haier-session.json
 *.apks
 *.idsig
+/tools/events.log

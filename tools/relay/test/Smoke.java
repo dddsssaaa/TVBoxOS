@@ -1,0 +1,92 @@
+import android.content.Context;
+import android.media.MediaPlayer;
+import android.net.Uri;
+import haier.v4.Relay;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+
+public class Smoke {
+  static int checks;
+
+  static String get(URL u, String method, String range, int expect) throws Exception {
+    HttpURLConnection c = (HttpURLConnection) u.openConnection(Proxy.NO_PROXY);
+    c.setRequestMethod(method);
+    c.setConnectTimeout(4000);
+    c.setReadTimeout(4000);
+    if (range != null) c.setRequestProperty("Range", range);
+    int status = c.getResponseCode();
+    check(status == expect);
+    try {
+      return status >= 400
+          ? ""
+          : new String(c.getInputStream().readAllBytes(), StandardCharsets.US_ASCII);
+    } finally {
+      c.disconnect();
+    }
+  }
+
+  static void check(boolean value) {
+    if (!value) throw new AssertionError("failed at " + checks);
+    checks++;
+  }
+
+  static URL start(MediaPlayer player, String file) throws Exception {
+    Relay.attach(player, new Context(), Uri.parse("https://origin.invalid/" + file), null);
+    URL base = new URL(player.url);
+    check(base.getHost().equals("127.0.0.1"));
+    return base;
+  }
+
+  public static void main(String[] args) throws Exception {
+    MediaPlayer player = new MediaPlayer();
+    File dir = new File("test-cache");
+    dir.mkdirs();
+    try {
+      Relay.attach(player, new Context(), Uri.parse("file:///video.mp4"), null);
+      check(player.url.equals("file:///video.mp4"));
+      URL mp4 = start(player, "sample.mp4");
+      check(get(mp4, "GET", null, 200).equals("0123456789"));
+      check(get(mp4, "GET", "bytes=2-4", 206).equals("234"));
+      URL m = start(player, "master.m3u8");
+      String list = get(m, "GET", null, 200);
+      check(list.startsWith("#EXTM3U") && !list.contains("origin.invalid"));
+      String[] lines = list.split("\n");
+      check(lines.length == 14);
+      check(get(m, "GET", "bytes=0-6", 206).equals("#EXTM3U"));
+      check(get(m, "HEAD", null, 200).isEmpty());
+      check(get(m, "GET", "bytes=8000-", 416).isEmpty());
+      URL front = new URL(m, lines[4]);
+      check(get(front, "GET", null, 200).equals("0123456789"));
+      check(get(front, "GET", "bytes=-3", 206).equals("789"));
+      check(get(front, "GET", "bytes=2-4", 206).equals("234"));
+      check(get(front, "GET", "bytes=99-", 416).isEmpty());
+      check(get(front, "HEAD", null, 200).isEmpty());
+      for (int i = 1; i < 5; i++)
+        check(get(new URL(m, lines[4 + 2 * i]), "GET", null, 200).equals("0123456789"));
+      check(get(new URL(m, "unknown"), "GET", null, 404).isEmpty());
+      URL many = start(player, "many.m3u8");
+      String[] full = get(many, "GET", null, 200).split("\n");
+      check(full.length == 8468);
+      check(get(new URL(many, full[8466]), "GET", null, 200).equals("0123456789"));
+      URL secure = start(player, "protected.m3u8");
+      String[] playlist = get(secure, "GET", null, 200).split("\n");
+      check(playlist.length == 6);
+      URL fixture = new URL(secure, playlist[4]);
+      String original = new String(haier.routes.Router.fixture(), StandardCharsets.US_ASCII);
+      check(get(fixture, "GET", null, 200).equals(original));
+      check(get(fixture, "GET", "bytes=16300-16500", 206).equals(original.substring(16300, 16501)));
+      check(
+          get(fixture, "GET", "bytes=-613", 206)
+              .equals(original.substring(original.length() - 613)));
+      check(get(fixture, "GET", "bytes=40000-", 416).isEmpty());
+      check(get(fixture, "HEAD", null, 200).isEmpty());
+      get(start(player, "reject.m3u8"), "GET", null, 502);
+    } finally {
+      Relay.stop(player);
+    }
+    check(dir.list().length == 0);
+    System.out.println("OK " + checks + " checks");
+    System.exit(0);
+  }
+}
