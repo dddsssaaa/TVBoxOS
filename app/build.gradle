@@ -17,6 +17,7 @@ android {
         }
     }
 
+    sourceSets.legacy.res.srcDir 'src/haier/res'
     packagingOptions {
         exclude 'META-INF/DEPENDENCIES'
     }
@@ -24,6 +25,8 @@ android {
     flavorDimensions "mode"
     productFlavors {
         legacy {
+            applicationId 'com.github.tvbox.haierdiag'
+            versionName 'V4.51-src'
             dimension "mode"
             minSdkVersion 14
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
@@ -108,6 +111,8 @@ repositories {
 dependencies {
     api fileTree(dir: "libs", include: ["*.jar","*.aar"])
 
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20231013'
     implementation 'org.nanohttpd:nanohttpd:2.3.1'
     implementation 'com.google.zxing:core:3.3.0'
     implementation 'androidx.appcompat:appcompat:1.3.0'
@@ -136,7 +141,7 @@ dependencies {
 
     implementation project(":player")
     implementation project(":quickjs")
-    pythonImplementation project(":pyramid")
+    if (findProject(":pyramid") != null) pythonImplementation project(":pyramid")
 
 
     implementation 'com.lzy.net:okgo:3.0.4'

@@ -1,0 +1,47 @@
+name: Haier API 15
+on:
+  push:
+    branches: [haier-api15]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: haier-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  legacy:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '7.3.3'
+          cache-read-only: false
+      - name: Install Android libraries
+        run: sdkmanager 'platforms;android-33' 'build-tools;30.0.3'
+      - name: Build Legacy from this checkout
+        run: gradle --console plain --no-daemon -PhaierOnly :app:testLegacyDebugUnitTest :app:assembleLegacyRelease
+      - name: Check unsigned build
+        run: |
+          mkdir dist
+          cp app/build/outputs/apk/legacy/release/*.apk dist/TVBox-Haier-unsigned.apk
+          cd dist
+          "$ANDROID_HOME/build-tools/30.0.3/aapt" dump badging TVBox-Haier-unsigned.apk > badging.txt
+          head -n 3 badging.txt
+          grep -q "package: name='com.github.tvbox.haierdiag'" badging.txt
+          grep -q "sdkVersion:'14'" badging.txt
+          echo "$GITHUB_SHA" > commit.txt
+          sha256sum TVBox-Haier-unsigned.apk > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: haier-api15-unsigned
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error

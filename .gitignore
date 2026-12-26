@@ -98,3 +98,12 @@ lint/tmp/
 
 *.hprof
 output-metadata.json
+
+# Haier local-only settings and signing files
+*.p12
+*.jks
+*.keystore
+*.storepass
+haier-session.json
+*.apks
+*.idsig
