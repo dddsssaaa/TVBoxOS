@@ -143,6 +143,7 @@ public class DetailActivity extends BaseActivity {
 
     @Override
     protected void init() {
+        haier.diag.Trace.detail();
         EventBus.getDefault().register(this);
         initView();
         initViewModel();
@@ -219,7 +220,7 @@ public class DetailActivity extends BaseActivity {
                 TextView tvSeries = helper.getView(R.id.tvSeriesGroup);
                 tvSeries.setText(item);
                 if (helper.getLayoutPosition() == getData().size() - 1) {
-                    helper.itemView.setId(View.generateViewId());
+                    helper.itemView.setId(androidx.core.view.ViewCompat.generateViewId());
                     helper.itemView.setNextFocusRightId(helper.itemView.getId());
                 }else {
                     helper.itemView.setNextFocusRightId(View.NO_ID);
@@ -525,6 +526,16 @@ public class DetailActivity extends BaseActivity {
 
     private List<Runnable> pauseRunnable = null;
 
+    public VodInfo routeDetail() { return vodInfo; }
+
+    public boolean ownsPreview(haier.routes.Router.Host host) { return playFragment == host; }
+
+    public void playSelectedRoute() {
+        seriesFlagAdapter.setNewData(vodInfo.seriesFlags);
+        refreshList();
+        jumpToPlay();
+    }
+
     private void jumpToPlay() {
         if (vodInfo != null && vodInfo.seriesMap.get(vodInfo.playFlag).size() > 0) {
             preFlag = vodInfo.playFlag;
@@ -745,6 +756,7 @@ public class DetailActivity extends BaseActivity {
                         if (vodInfo.playFlag == null || !vodInfo.seriesMap.containsKey(vodInfo.playFlag))
                             vodInfo.playFlag = (String) vodInfo.seriesMap.keySet().toArray()[0];
 
+                        haier.routes.Router.rank(DetailActivity.this);
                         int flagScrollTo = 0;
                         for (int j = 0; j < vodInfo.seriesFlags.size(); j++) {
                             VodInfo.VodSeriesFlag flag = vodInfo.seriesFlags.get(j);
@@ -1065,6 +1077,7 @@ public class DetailActivity extends BaseActivity {
             windowsFull = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         }
         fullWindows = !fullWindows;
+        haier.diag.Trace.toggle(fullWindows);
         llPlayerFragmentContainer.setLayoutParams(fullWindows ? windowsFull : windowsPreview);
         llPlayerFragmentContainerBlock.setVisibility(fullWindows ? View.GONE : View.VISIBLE);
         mGridView.setVisibility(fullWindows ? View.GONE : View.VISIBLE);

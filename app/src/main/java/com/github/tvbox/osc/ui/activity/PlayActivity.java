@@ -111,7 +111,7 @@ import tv.danmaku.ijk.media.player.IjkTimedText;
 import xyz.doikki.videoplayer.player.AbstractPlayer;
 import xyz.doikki.videoplayer.player.ProgressManager;
 
-public class PlayActivity extends BaseActivity {
+public class PlayActivity extends BaseActivity implements haier.routes.Router.Host {
     private MyVideoView mVideoView;
     private TextView mPlayLoadTip;
     private ImageView mPlayLoadErr;
@@ -129,6 +129,7 @@ public class PlayActivity extends BaseActivity {
 
     @Override
     protected void init() {
+        haier.diag.Trace.play();
         initView();
         initViewModel();
         initData();
@@ -476,7 +477,11 @@ public class PlayActivity extends BaseActivity {
         dialog.show();
     }
 
-    void setTip(String msg, boolean loading, boolean err) {
+    @Override public android.app.Activity routeActivity() { return this; }
+    @Override public VodInfo routeVideo() { return mVodInfo; }
+    @Override public MyVideoView routePlayer() { return mVideoView; }
+
+    @Override public void setTip(String msg, boolean loading, boolean err) {
         runOnUiThread(new Runnable() {//影魔 解决解析偶发闪退
             @Override
             public void run() {
@@ -495,6 +500,7 @@ public class PlayActivity extends BaseActivity {
     }
 
     void errorWithRetry(String err, boolean finish) {
+        if (haier.routes.Router.failure(this)) return;
         if (!autoRetry()) {
             runOnUiThread(new Runnable() {
                 @Override
@@ -831,6 +837,7 @@ public class PlayActivity extends BaseActivity {
 
     @Override
     protected void onDestroy() {
+        haier.routes.Router.leave(this);
         super.onDestroy();
         if (mVideoView != null) {
             mVideoView.release();
@@ -1005,7 +1012,7 @@ public class PlayActivity extends BaseActivity {
             mController.showParse(false);
             return;
         }
-        sourceViewModel.getPlay(sourceKey, mVodInfo.playFlag, progressKey, vs.url, subtitleCacheKey);
+        haier.routes.Router.start(this, sourceViewModel, sourceKey, mVodInfo.playFlag, progressKey, vs.url, subtitleCacheKey);
     }
 
     private String playSubtitle;

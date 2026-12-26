@@ -7,6 +7,7 @@ android {
         applicationId 'com.github.tvbox.osc'
         targetSdkVersion 28
         versionCode 1
+        buildConfigField 'boolean', 'HAIER', 'false'
         versionName '1.0.0'
         multiDexEnabled true
         //设置room的Schema的位置
@@ -17,7 +18,6 @@ android {
         }
     }
 
-    sourceSets.legacy.res.srcDir 'src/haier/res'
     packagingOptions {
         exclude 'META-INF/DEPENDENCIES'
     }
@@ -27,6 +27,7 @@ android {
         legacy {
             applicationId 'com.github.tvbox.haierdiag'
             versionName 'V4.51-src'
+            buildConfigField 'boolean', 'HAIER', 'true'
             dimension "mode"
             minSdkVersion 14
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
@@ -43,6 +44,9 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro', 'proguard-python.pro'
         }
     }
+
+    sourceSets.legacy.res.srcDir 'src/haier/res'
+    sourceSets.legacy.assets.srcDir 'src/haier/assets'
 
     buildTypes {
         debug {

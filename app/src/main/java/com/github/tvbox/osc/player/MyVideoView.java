@@ -22,6 +22,12 @@ public class MyVideoView extends VideoView {
         super(context, attrs, defStyleAttr);
     }
 
+    @Override
+    protected void setPlayState(int state) {
+        haier.diag.Trace.state(state);
+        super.setPlayState(state);
+    }
+
     public AbstractPlayer getMediaPlayer() {
         return mMediaPlayer;
     }

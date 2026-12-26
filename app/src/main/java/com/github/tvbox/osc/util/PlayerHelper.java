@@ -74,9 +74,13 @@ public class PlayerHelper {
         } else if (playerType == 2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {
             playerFactory = ExoMediaPlayerFactory.create();
         } else {
-            playerFactory = AndroidMediaPlayerFactory.create();
+            playerFactory = com.github.tvbox.osc.BuildConfig.HAIER
+                    ? new haier.v4.HaierPlayer.Factory() : AndroidMediaPlayerFactory.create();
         }
         RenderViewFactory renderViewFactory = null;
+        if (Build.VERSION.SDK_INT == 15 && playerFactory instanceof haier.v4.HaierPlayer.Factory) {
+            renderType = 1; // SurfaceView rebinds the holder on each preview/fullscreen resize.
+        }
         switch (renderType) {
             case 0:
             default:
@@ -120,10 +124,14 @@ public class PlayerHelper {
         } else if (playType == 2 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {
             playerFactory = ExoMediaPlayerFactory.create();
         } else {
-            playerFactory = AndroidMediaPlayerFactory.create();
+            playerFactory = com.github.tvbox.osc.BuildConfig.HAIER
+                    ? new haier.v4.HaierPlayer.Factory() : AndroidMediaPlayerFactory.create();
         }
         int renderType = Hawk.get(HawkConfig.PLAY_RENDER, 0);
         RenderViewFactory renderViewFactory = null;
+        if (Build.VERSION.SDK_INT == 15 && playerFactory instanceof haier.v4.HaierPlayer.Factory) {
+            renderType = 1; // SurfaceView rebinds the holder on each preview/fullscreen resize.
+        }
         switch (renderType) {
             case 0:
             default:

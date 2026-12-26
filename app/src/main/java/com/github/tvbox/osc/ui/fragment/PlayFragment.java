@@ -113,7 +113,7 @@ import tv.danmaku.ijk.media.player.IjkTimedText;
 import xyz.doikki.videoplayer.player.AbstractPlayer;
 import xyz.doikki.videoplayer.player.ProgressManager;
 
-public class PlayFragment extends BaseLazyFragment {
+public class PlayFragment extends BaseLazyFragment implements haier.routes.Router.Host {
     private MyVideoView mVideoView;
     private TextView mPlayLoadTip;
     private ImageView mPlayLoadErr;
@@ -491,7 +491,11 @@ public class PlayFragment extends BaseLazyFragment {
         dialog.show();
     }
 
-    void setTip(String msg, boolean loading, boolean err) {
+    @Override public android.app.Activity routeActivity() { return getActivity(); }
+    @Override public VodInfo routeVideo() { return mVodInfo; }
+    @Override public MyVideoView routePlayer() { return mVideoView; }
+
+    @Override public void setTip(String msg, boolean loading, boolean err) {
         if (!isAdded()) return;
         requireActivity().runOnUiThread(new Runnable() { //影魔
             @Override
@@ -511,6 +515,7 @@ public class PlayFragment extends BaseLazyFragment {
     }
 
     void errorWithRetry(String err, boolean finish) {
+        if (haier.routes.Router.failure(this)) return;
         if (!autoRetry()) {
             if (!isAdded()) return;
             requireActivity().runOnUiThread(new Runnable() {
@@ -867,6 +872,7 @@ public class PlayFragment extends BaseLazyFragment {
 
     @Override
     public void onDestroyView() {
+        haier.routes.Router.leave(this);
         super.onDestroyView();
         EventBus.getDefault().unregister(this);
         if (mVideoView != null) {
@@ -1051,7 +1057,7 @@ public class PlayFragment extends BaseLazyFragment {
             mController.showParse(false);
             return;
         }
-        sourceViewModel.getPlay(sourceKey, mVodInfo.playFlag, progressKey, vs.url, subtitleCacheKey);
+        haier.routes.Router.start(this, sourceViewModel, sourceKey, mVodInfo.playFlag, progressKey, vs.url, subtitleCacheKey);
     }
 
     private String playSubtitle;

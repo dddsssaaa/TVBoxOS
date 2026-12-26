@@ -256,7 +256,8 @@ public class AndroidMediaPlayer extends AbstractPlayer implements MediaPlayer.On
         mPlayerEventListener.onPrepared();
         start();
         // 修复播放纯音频时状态出错问题
-        if (!isVideo()) {
+        // ICS lacks getTrackInfo() and some MStar builds omit the rendering-start event.
+        if (Build.VERSION.SDK_INT < 16 || !isVideo()) {
             mPlayerEventListener.onInfo(AbstractPlayer.MEDIA_INFO_RENDERING_START, 0);
         }
     }

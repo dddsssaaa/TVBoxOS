@@ -45,6 +45,7 @@ public class App extends MultiDexApplication {
     public void onCreate() {
         super.onCreate();
         instance = this;
+        if (com.github.tvbox.osc.BuildConfig.HAIER) haier.diag.Trace.install(this);
         initParams();
         // Enable TLS v1.1-v1.3 for Android 4.0-9.0
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
@@ -74,7 +75,13 @@ public class App extends MultiDexApplication {
         Hawk.init(this).build();
         Hawk.put(HawkConfig.DEBUG_OPEN, false);
         if (!Hawk.contains(HawkConfig.PLAY_TYPE)) {
-            Hawk.put(HawkConfig.PLAY_TYPE, 1);
+            Hawk.put(HawkConfig.PLAY_TYPE, com.github.tvbox.osc.BuildConfig.HAIER ? 0 : 1);
+        }
+        if (com.github.tvbox.osc.BuildConfig.HAIER) {
+            if (!Hawk.contains(HawkConfig.SHOW_PREVIEW)) Hawk.put(HawkConfig.SHOW_PREVIEW, true);
+            if (!Hawk.contains(HawkConfig.API_URL)) {
+                Hawk.put(HawkConfig.API_URL, "clan://localhost/TVBox/tvbox-haier-direct-4.json");
+            }
         }
     }
 

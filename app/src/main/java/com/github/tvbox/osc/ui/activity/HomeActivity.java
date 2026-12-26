@@ -117,6 +117,7 @@ public class HomeActivity extends BaseActivity {
 
     @Override
     protected void init() {
+        haier.diag.Trace.home();
         EventBus.getDefault().register(this);
         ControlManager.get().startServer();
         initView();
