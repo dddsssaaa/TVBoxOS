@@ -85,7 +85,18 @@ public class Smoke {
     } finally {
       Relay.stop(player);
     }
-    check(dir.list().length == 0);
+    // shutdownNow interrupts preload workers. Their finally blocks can finish after stop().
+    long started = System.nanoTime();
+    String[] remaining = dir.list();
+    while (remaining != null
+        && remaining.length > 0
+        && System.nanoTime() - started < 2_000_000_000L) {
+      Thread.sleep(20);
+      remaining = dir.list();
+    }
+    if (remaining == null || remaining.length > 0)
+      System.err.println("Relay cache after stop: " + java.util.Arrays.toString(remaining));
+    check(remaining != null && remaining.length == 0);
     System.out.println("OK " + checks + " checks");
     System.exit(0);
   }
