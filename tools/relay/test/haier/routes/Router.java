@@ -11,6 +11,19 @@ public final class Router {
   public static final java.util.concurrent.atomic.AtomicInteger adLoads =
       new java.util.concurrent.atomic.AtomicInteger();
   public static volatile boolean concurrent;
+  public static final java.util.concurrent.atomic.AtomicInteger masters =
+      new java.util.concurrent.atomic.AtomicInteger();
+  public static final java.util.concurrent.atomic.AtomicInteger children =
+      new java.util.concurrent.atomic.AtomicInteger();
+  public static volatile boolean rejectChild;
+  public static volatile haier.v4.Opening opening;
+
+  public static haier.v4.Opening takeOpening() {
+    haier.v4.Opening candidate = opening;
+    opening = null;
+    return candidate;
+  }
+
   private static final byte[] key = new byte[16];
 
   static {
@@ -78,10 +91,19 @@ public final class Router {
           if (path.startsWith("/ads/")) adLoads.incrementAndGet();
           if (path.equals("/cue.m3u8")) {
             String list =
-                "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:40\n"
+                "#EXTM3U\n"
+                    + "#EXT-X-TARGETDURATION:10\n"
+                    + "#EXT-X-MEDIA-SEQUENCE:40\n"
                     + "#EXT-X-KEY:METHOD=AES-128,URI=\"asset.key\"\n"
-                    + "#EXT-X-CUE-OUT:2\n#EXTINF:1,\nads/a.ts\n#EXTINF:1,\nads/b.ts\n#EXT-X-CUE-IN\n"
-                    + "#EXTINF:10,\nfixture.ts\n#EXT-X-ENDLIST\n";
+                    + "#EXT-X-CUE-OUT:2\n"
+                    + "#EXTINF:1,\n"
+                    + "ads/a.ts\n"
+                    + "#EXTINF:1,\n"
+                    + "ads/b.ts\n"
+                    + "#EXT-X-CUE-IN\n"
+                    + "#EXTINF:10,\n"
+                    + "fixture.ts\n"
+                    + "#EXT-X-ENDLIST\n";
             return response.body(ResponseBody.create(null, list)).build();
           }
           if (path.equals("/cuts.m3u8")) {
@@ -89,7 +111,12 @@ public final class Router {
             for (int i = 0; i < 60; i++) {
               if (i == 32 || i == 55)
                 list.append(
-                    "#EXT-X-DISCONTINUITY\n#EXTINF:5,\nads/x.ts\n#EXTINF:3.7,\nads/y.ts\n#EXT-X-DISCONTINUITY\n");
+                    "#EXT-X-DISCONTINUITY\n"
+                        + "#EXTINF:5,\n"
+                        + "ads/x.ts\n"
+                        + "#EXTINF:3.7,\n"
+                        + "ads/y.ts\n"
+                        + "#EXT-X-DISCONTINUITY\n");
               list.append("#EXTINF:4,\nfilm/").append(i).append(".ts\n");
             }
             return response
@@ -114,6 +141,14 @@ public final class Router {
           if (path.equals("/fixture.ts"))
             return response.body(ResponseBody.create(null, segment())).build();
           if (path.equals("/reject.m3u8")) response.code(404);
+          if (path.equals("/index.m3u8")) {
+            children.incrementAndGet();
+            if (rejectChild) {
+              rejectChild = false;
+              throw new IOException("first request failed");
+            }
+          }
+          if (path.equals("/master.m3u8")) masters.incrementAndGet();
           if (path.equals("/master.m3u8"))
             return response
                 .body(

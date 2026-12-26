@@ -1,6 +1,8 @@
 import android.content.Context;
 import android.media.MediaPlayer;
 import android.net.Uri;
+import haier.routes.Router;
+import haier.v4.Opening;
 import haier.v4.Relay;
 import java.io.*;
 import java.net.*;
@@ -38,6 +40,49 @@ public class Smoke {
     return base;
   }
 
+  private static void probe(String file) throws Exception {
+    okhttp3.OkHttpClient client = Router.tune(new okhttp3.OkHttpClient.Builder()).build();
+    okhttp3.Call call =
+        client.newCall(new okhttp3.Request.Builder().url("https://origin.invalid/" + file).build());
+    long sent = System.nanoTime() / 1000000L;
+    okhttp3.Response r = call.execute();
+    check(r.peekBody(256).string().contains("#EXTM3U"));
+    Router.opening = new Opening(Runnable::run, call, r, sent, System.nanoTime() / 1000000L);
+  }
+
+  private static void openingChecks(MediaPlayer player) throws Exception {
+    probe("master.m3u8");
+    check(Router.masters.get() == 1 && Router.children.get() == 1);
+    URL ready = start(player, "master.m3u8");
+    check(get(ready, "GET", null, 200).contains("#EXT-X-ENDLIST"));
+    check(get(ready, "GET", null, 200).contains("#EXT-X-ENDLIST"));
+    check(Router.masters.get() == 1 && Router.children.get() == 1);
+    // A second playback of the same address must not reuse the first session.
+    check(get(start(player, "master.m3u8"), "GET", null, 200).contains("#EXT-X-ENDLIST"));
+    check(Router.masters.get() == 2 && Router.children.get() == 2);
+    Router.rejectChild = true;
+    probe("master.m3u8");
+    check(get(start(player, "master.m3u8"), "GET", null, 200).contains("#EXT-X-ENDLIST"));
+    check(Router.masters.get() == 3 && Router.children.get() == 4);
+    probe("index.m3u8");
+    Relay.attach(
+        player,
+        new Context(),
+        Uri.parse("https://origin.invalid/index.m3u8"),
+        java.util.Collections.singletonMap("Referer", "https://origin.invalid/"));
+    check(get(new URL(player.url), "GET", null, 200).contains("#EXT-X-ENDLIST"));
+    check(Router.children.get() == 6);
+    probe("index.m3u8");
+    check(get(start(player, "index.m3u8?id=2"), "GET", null, 200).contains("#EXT-X-ENDLIST"));
+    check(Router.children.get() == 8);
+    probe("index.m3u8");
+    Router.opening.cancel();
+    check(get(start(player, "index.m3u8"), "GET", null, 200).contains("#EXT-X-ENDLIST"));
+    check(Router.children.get() == 10);
+    probe("many.m3u8");
+    check(get(start(player, "many.m3u8"), "GET", null, 200).split("\n").length == 8468);
+  }
+
   public static void main(String[] args) throws Exception {
     MediaPlayer player = new MediaPlayer();
     File dir = new File("test-cache");
@@ -48,6 +93,7 @@ public class Smoke {
       URL mp4 = start(player, "sample.mp4");
       check(get(mp4, "GET", null, 200).equals("0123456789"));
       check(get(mp4, "GET", "bytes=2-4", 206).equals("234"));
+      openingChecks(player);
       URL m = start(player, "master.m3u8");
       String list = get(m, "GET", null, 200);
       check(list.startsWith("#EXTM3U") && !list.contains("origin.invalid"));

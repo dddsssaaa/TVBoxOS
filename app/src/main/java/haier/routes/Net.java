@@ -3,10 +3,12 @@ package haier.routes;
 import com.github.tvbox.osc.base.App;
 import com.github.tvbox.osc.bean.SourceBean;
 import haier.diag.Trace;
+import haier.v4.Opening;
 import java.io.*;
 import java.security.*;
 import java.security.cert.CertificateFactory;
 import java.util.*;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.*;
 import okhttp3.*;
@@ -91,6 +93,8 @@ final class Net {
 
   private static final Roots roots = new Roots();
 
+  private static final ConnectionPool pool = new ConnectionPool();
+
   static OkHttpClient.Builder tune(OkHttpClient.Builder b) {
     ConnectionSpec modern =
         new ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
@@ -104,7 +108,28 @@ final class Net {
             .build();
     // Only use verified CA chains and the default OkHttp hostname verifier.
     if (roots.factory != null) b.sslSocketFactory(roots.factory, roots.trust);
-    return b.connectionSpecs(Arrays.asList(modern, compat, ConnectionSpec.CLEARTEXT))
+    return b.connectionPool(pool)
+        .eventListenerFactory(
+            call -> {
+              if (!call.request().url().encodedPath().toLowerCase(Locale.US).endsWith(".m3u8"))
+                return okhttp3.EventListener.NONE;
+              return new okhttp3.EventListener() {
+                private boolean connecting;
+
+                @Override
+                public void connectStart(
+                    Call call, java.net.InetSocketAddress address, java.net.Proxy proxy) {
+                  connecting = true;
+                }
+
+                @Override
+                public void connectionAcquired(Call call, Connection connection) {
+                  Trace.route("list connection reused=" + !connecting);
+                  connecting = false;
+                }
+              };
+            })
+        .connectionSpecs(Arrays.asList(modern, compat, ConnectionSpec.CLEARTEXT))
         .followSslRedirects(false);
   }
 
@@ -117,8 +142,22 @@ final class Net {
   volatile Call pending;
   volatile boolean cancelled;
 
-  void stop() {
+  private Opening opening;
+
+  synchronized Opening takeOpening() {
+    Opening current = opening;
+    opening = null;
+    return current;
+  }
+
+  synchronized void discardOpening() {
+    if (opening != null) opening.cancel();
+    opening = null;
+  }
+
+  synchronized void stop() {
     cancelled = true;
+    discardOpening();
     Call c = pending;
     if (c != null) c.cancel();
   }
@@ -168,15 +207,36 @@ final class Net {
     }
   }
 
-  String check(String url) {
+  String check(String url, Executor worker) {
+    long start = System.nanoTime() / 1000000L;
     Response r = null;
     try {
-      r = request(HttpUrl.parse(url));
+      HttpUrl original = HttpUrl.parse(url);
+      r = request(original);
+      long headers = System.nanoTime() / 1000000L;
       int code = r.code();
       if (!r.isSuccessful()) return "http" + code;
-      String prefix = new String(read(r, 256), "ISO-8859-1");
-      if (prefix.contains("#EXTM3U")
-          || (prefix.length() > 8 && "ftyp".equals(prefix.substring(4, 8)))) return "media";
+      String prefix = new String(r.peekBody(256).bytes(), "ISO-8859-1");
+      if (prefix.contains("#EXTM3U")) {
+        if (code == 200
+            && original.isHttps()
+            && r.priorResponse() == null
+            && original.equals(r.request().url())
+            && r.header("Content-Range") == null
+            && original.encodedPath().toLowerCase(Locale.US).endsWith(".m3u8")
+            && original.username().isEmpty()
+            && original.password().isEmpty()) {
+          synchronized (this) {
+            if (!cancelled) {
+              discardOpening();
+              opening = new Opening(worker, pending, r, start, headers);
+              r = null;
+            }
+          }
+        }
+        return "media";
+      }
+      if (prefix.length() > 8 && "ftyp".equals(prefix.substring(4, 8))) return "media";
       if (prefix.length() == 0) return "empty";
       // Unknown containers or header-dependent replies need the normal player path.
       return "unknown";
@@ -188,6 +248,7 @@ final class Net {
     } finally {
       if (r != null) r.close();
       pending = null;
+      Trace.route("probe ms=" + (System.nanoTime() / 1000000L - start));
     }
   }
 

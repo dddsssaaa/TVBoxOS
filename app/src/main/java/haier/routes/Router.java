@@ -15,6 +15,7 @@ import com.github.tvbox.osc.ui.activity.*;
 import com.github.tvbox.osc.viewmodel.SourceViewModel;
 import haier.diag.Trace;
 import haier.v4.HaierPlayer;
+import haier.v4.Opening;
 import java.util.*;
 import java.util.concurrent.*;
 import okhttp3.*;
@@ -96,6 +97,11 @@ public final class Router {
 
   public static OkHttpClient.Builder tune(OkHttpClient.Builder b) {
     return Net.tune(b);
+  }
+
+  public static Opening takeOpening() {
+    Router r = live;
+    return r == null ? null : r.net.takeOpening();
   }
 
   public static void rank(DetailActivity a) {
@@ -233,6 +239,7 @@ public final class Router {
   }
 
   private void begin() {
+    net.discardOpening();
     attempted.add(now.url);
     final int turn = ++serial;
     playing = false;
@@ -251,7 +258,7 @@ public final class Router {
         new Runnable() {
           public void run() {
             final String target = page ? net.resolvePage(url) : url;
-            final String result = target == null ? "unresolved" : net.check(target);
+            final String result = target == null ? "unresolved" : net.check(target, workers);
             ui.post(
                 new Runnable() {
                   public void run() {

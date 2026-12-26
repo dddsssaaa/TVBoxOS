@@ -5,7 +5,7 @@ dependencies { relayHarness 'com.squareup.okhttp3:okhttp:3.12.11' }
 def output = layout.buildDirectory.dir("haierRelay")
 tasks.register("compileHaierRelaySmoke", JavaCompile) {
     source fileTree("tools/relay/test") { include "**/*.java" }
-    source fileTree("app/src/main/java/haier/v4") { include "Relay.java", "BufferBudget.java", "AdBreaks.java" }
+    source fileTree("app/src/main/java/haier/v4") { include "Relay.java", "BufferBudget.java", "AdBreaks.java", "Opening.java" }
     destinationDirectory.set(output)
     options.encoding = "UTF-8"
     sourceCompatibility = "11"

@@ -35,15 +35,16 @@ final class AdBreaks {
       count++;
       millis += duration;
       int q = uri.indexOf('?');
-      String path = q < 0 ? uri : uri.substring(0, q);
-      String dir = path.substring(0, path.lastIndexOf('/') + 1);
-      if (directory == null) directory = dir;
-      else if (!directory.equals(dir)) mixed = true;
+      int length = q < 0 ? uri.length() : q;
+      int end = uri.lastIndexOf('/', length - 1) + 1;
+      if (directory == null) directory = uri.substring(0, end);
+      else if (directory.length() != end || !uri.startsWith(directory)) mixed = true;
       if (millis > MAX_BREAK_MS
           || count > 64
-          || path.length() > 512
-          || (signature != null && signature.length() + path.length() > 4096)) signature = null;
-      if (signature != null) signature.append(duration).append(':').append(path).append('\n');
+          || length > 512
+          || (signature != null && signature.length() + length > 4096)) signature = null;
+      if (signature != null)
+        signature.append(duration).append(':').append(uri, 0, length).append('\n');
     }
   }
 
@@ -66,7 +67,21 @@ final class AdBreaks {
     return result;
   }
 
+  // Store only numeric durations, never a second list of paths. The relay can use
+  // these even if no ad was found. Zero means the scan stopped before this entry.
+  static final class Durations {
+    private double[] values;
+
+    double get(int index) {
+      return values != null && index < values.length ? values[index] : 0;
+    }
+  }
+
   static AdBreaks scan(String text) throws IOException {
+    return scan(text, null);
+  }
+
+  static AdBreaks scan(String text, Durations cache) throws IOException {
     if (!text.contains("#EXT-X-ENDLIST")
         || (!text.contains("#EXT-X-DISCONTINUITY") && !text.contains("#EXT-X-CUE-OUT"))
         || text.contains("#EXT-X-STREAM-INF")
@@ -78,6 +93,7 @@ final class AdBreaks {
         || text.contains("#EXT-X-GAP")
         || text.contains("#EXT-X-PART")
         || text.contains("#EXT-X-I-FRAMES-ONLY")) return null;
+    if (cache != null) cache.values = new double[Math.min(12000, text.length() / 16)];
     BufferedReader reader = new BufferedReader(new StringReader(text));
     ArrayList<Block> blocks = new ArrayList<>();
     Block current = new Block(0, false);
@@ -99,6 +115,7 @@ final class AdBreaks {
         try {
           double seconds = Double.parseDouble(line.substring(8, comma < 0 ? line.length() : comma));
           if (!(seconds > 0 && seconds <= 120)) return null;
+          if (cache != null && index < cache.values.length) cache.values[index] = seconds;
           pending = (int) Math.round(seconds * 1000);
         } catch (NumberFormatException e) {
           return null;

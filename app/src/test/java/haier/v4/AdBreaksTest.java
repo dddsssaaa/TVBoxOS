@@ -50,6 +50,19 @@ public class AdBreaksTest {
   }
 
   @Test
+  public void cachedDurationsPreservePrecisionAndUpstreamIndexes() throws Exception {
+    String ad = block("ads", 3, "4.2316");
+    String list = movie(ad, ad).replace("3,", "3.0004,");
+    AdBreaks.Durations times = new AdBreaks.Durations();
+    AdBreaks p = AdBreaks.scan(list, times);
+    assertEquals(6, p.skipped.cardinality());
+    assertEquals(3.0004, times.get(79), 0);
+    assertEquals(4.2316, times.get(82), 0);
+    assertEquals(2, times.get(83), 0);
+    assertEquals(0, times.get(12000), 0);
+  }
+
+  @Test
   public void distinctAdsWithDedicatedDirectory() throws Exception {
     AdBreaks p = AdBreaks.scan(movie(block("ads/campaign", 3, "5"), block("commercials", 6, "4")));
     assertEquals(9, p.skipped.cardinality());

@@ -7,7 +7,6 @@ import android.util.Log;
 import haier.routes.Router;
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
-import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.File;
@@ -93,6 +92,7 @@ public final class Relay implements Runnable {
   private String path;
   private volatile String prefix;
   private final HttpUrl root;
+  private volatile Opening opening;
   private volatile ServerSocket server;
   private volatile String source;
   private volatile int working;
@@ -383,6 +383,11 @@ public final class Relay implements Runnable {
     private Network() {}
   }
 
+  static Call listCall(HttpUrl url) {
+    return Network.client.newCall(
+        new Request.Builder().url(url).header("Accept-Encoding", "identity").build());
+  }
+
   private static final class Track {
     boolean denied;
     final HttpUrl endpoint;
@@ -506,6 +511,7 @@ public final class Relay implements Runnable {
   // Wait only on the relay worker, never on the UI thread. Stop waiting
   // immediately on cancellation, pressure or failed prefetch.
   private void awaitStartup() throws InterruptedException {
+    long start = ms();
     synchronized (sessionLock) {
       Item first = startup;
       if (first == null) return;
@@ -524,7 +530,13 @@ public final class Relay implements Runnable {
       }
       if (first == startup) {
         startup = null;
-        log("startup readyMs=" + millis + " reservedKiB=" + working / 1024);
+        log(
+            "startup readyMs="
+                + millis
+                + " reservedKiB="
+                + working / 1024
+                + " waitMs="
+                + (ms() - start));
         sessionLock.notifyAll();
       }
     }
@@ -605,6 +617,14 @@ public final class Relay implements Runnable {
       return;
     }
     Relay relay = new Relay(httpUrl, map, context);
+    Opening candidate = Router.takeOpening();
+    if (candidate != null) {
+      if (candidate.matches(httpUrl, relay.headers)) relay.opening = candidate;
+      else {
+        candidate.cancel();
+        log("list probe mismatch customHeaders=" + !relay.headers.isEmpty());
+      }
+    }
     relay.resumeMs = resume;
     relay.filterAds = filterAds;
     relay.savedFiltered = savedFiltered;
@@ -966,14 +986,28 @@ public final class Relay implements Runnable {
         Fetch fetch = new Fetch();
         long start = ms();
         try {
-          Response response = fetch.open(item.url, null);
-          if (response.code() != 200 && response.code() != 206) {
-            log("upstream list " + response.code());
-            throw new IOException("playlist status");
+          Opening.ListData data = null;
+          Opening candidate = opening;
+          if (candidate != null && item.url.equals(root)) {
+            try {
+              data = candidate.consume();
+            } finally {
+              opening = null;
+            }
           }
-          playlistBytes = playlist(response, 0);
-          boolean vod = new String(playlistBytes, "UTF-8").contains("#EXT-X-ENDLIST");
-          if (playlistBytes.length <= 786432) {
+          if (closed) throw new IOException("closed");
+          if (data == null) {
+            long sent = Opening.now();
+            Response response = fetch.open(item.url, null);
+            if (response.code() != 200 && response.code() != 206) {
+              log("upstream list " + response.code());
+              throw new IOException("playlist status");
+            }
+            data = Opening.read(response, 0, sent, Opening.now());
+          }
+          playlistBytes = playlist(data, 0);
+          boolean vod = data.vod;
+          if (playlistBytes.length <= Opening.LIMIT) {
             item.vod = playlistBytes;
             item.cachedAt = vod ? 0L : ms();
           }
@@ -1085,32 +1119,28 @@ public final class Relay implements Runnable {
 
   // Rebase playlist references against the final response URL (after redirects).
   // One-variant masters can be flattened once; multi-variant choice stays with the player.
-  private byte[] playlist(Response response, int depth) throws IOException {
-    InputStream input = response.body().byteStream();
-    ByteArrayOutputStream bytes = new ByteArrayOutputStream(4096);
-    byte[] buf = new byte[4096];
-    int count;
-    while ((count = input.read(buf)) != -1) {
-      if (bytes.size() + count > 786432) throw new IOException("list limit");
-      bytes.write(buf, 0, count);
-    }
-    HttpUrl base = response.request().url();
-    String text = bytes.toString("UTF-8").replace("\ufeff", "").trim();
-    if (!text.startsWith("#EXTM3U")) throw new IOException("not HLS");
+  private byte[] playlist(Opening.ListData data, int depth) throws IOException {
+    long started = ms();
+    HttpUrl base = data.url;
+    String text = data.text;
     boolean byteRanges = text.contains("#EXT-X-BYTERANGE");
-    boolean compact = text.contains("#EXT-X-ENDLIST") && !byteRanges;
+    data.vod = text.contains("#EXT-X-ENDLIST");
+    boolean compact = data.vod && !byteRanges;
+    boolean hasKey = text.contains("#EXT-X-KEY:");
+    boolean hasVariants = text.contains("#EXT-X-STREAM-INF:");
     boolean playerHls =
         compact
             && "https".equals(root.scheme())
             && "https".equals(base.scheme())
-            && text.contains("#EXT-X-KEY:")
+            && hasKey
             && !text.contains("#EXT-X-MAP:")
             && !text.contains("#EXT-X-SESSION-KEY:")
-            && !text.contains("#EXT-X-STREAM-INF:")
+            && !hasVariants
             && !text.contains("SAMPLE-AES")
             && !text.contains("#EXT-X-I-FRAMES-ONLY")
             && !text.contains("#EXT-X-DEFINE:")
-            && !text.replace("KEYFORMAT=\"identity\"", "").contains("KEYFORMAT=");
+            && (!text.contains("KEYFORMAT=")
+                || !text.replace("KEYFORMAT=\"identity\"", "").contains("KEYFORMAT="));
     BufferedReader lines = new BufferedReader(new StringReader(text));
     StringBuilder out = new StringBuilder(text.length() + 128);
     Item variant = null, first = null, previous = null;
@@ -1120,11 +1150,13 @@ public final class Relay implements Runnable {
     boolean nextVariant = false, encrypted = false;
     // Trim only simple, finite TS playlists. Keep original upstream sequence numbers
     // on Item; only the local player's rewritten view starts at zero.
+    long scanStart = ms();
+    AdBreaks.Durations durations = new AdBreaks.Durations();
     AdBreaks plan =
-        (filterAds || (resumeMs > 0 && savedFiltered))
-                && (playerHls || !text.contains("#EXT-X-KEY:"))
-            ? AdBreaks.scan(text)
+        compact && (filterAds || (resumeMs > 0 && savedFiltered)) && (playerHls || !hasKey)
+            ? AdBreaks.scan(text, durations)
             : null;
+    long scanned = ms();
     BitSet ads = filterAds && plan != null ? plan.skipped : null;
     long startMs =
         plan != null && savedFiltered != filterAds ? plan.translate(resumeMs, filterAds) : resumeMs;
@@ -1140,7 +1172,7 @@ public final class Relay implements Runnable {
             && !text.contains("#EXT-X-START")
             && !text.contains("#EXT-X-DISCONTINUITY-SEQUENCE")
             && (playerHls || !text.contains("#EXT-X-KEY"));
-    int upstreamIndex = 0, segmentMs = 0;
+    int upstreamIndex = 0, segmentMs = 0, savedDurations = 0;
     boolean skipSegment = false, boundary = false;
     if (ads != null) log("ad filter segments=" + ads.cardinality());
     double elapsed = 0;
@@ -1158,12 +1190,11 @@ public final class Relay implements Runnable {
             boundary = true;
             continue;
           }
-          if (line.startsWith("#EXTINF:")) {
-            skipSegment = ads.get(upstreamIndex++);
-            if (skipSegment) continue;
-          }
         }
         if (line.startsWith("#EXTINF:")) {
+          int index = upstreamIndex++;
+          skipSegment = ads != null && ads.get(index);
+          if (skipSegment) continue;
           if (boundary) out.append("#EXT-X-DISCONTINUITY\n");
           segmentMs = 0;
           if (firstInf < 0) firstInf = out.length();
@@ -1172,9 +1203,13 @@ public final class Relay implements Runnable {
             startIndex = segments;
             offset = Math.round(elapsed * 1000);
           }
-          int comma = line.indexOf(',');
           try {
-            double secs = Double.parseDouble(line.substring(8, comma < 0 ? line.length() : comma));
+            double secs = durations.get(index);
+            if (secs > 0) savedDurations++;
+            else {
+              int comma = line.indexOf(',');
+              secs = Double.parseDouble(line.substring(8, comma < 0 ? line.length() : comma));
+            }
             if (secs > 0 && secs < 86400) {
               segmentMs = (int) Math.round(secs * 1000);
               elapsed += secs;
@@ -1300,18 +1335,38 @@ public final class Relay implements Runnable {
             + " compact="
             + compact
             + " key="
-            + text.contains("#EXT-X-KEY:"));
+            + hasKey);
+    log(
+        "list work depth="
+            + depth
+            + " classifyMs="
+            + (scanStart - started)
+            + " adScanMs="
+            + (scanned - scanStart)
+            + " rewriteMs="
+            + (ms() - scanned)
+            + " durationsReused="
+            + savedDurations);
     if (depth == 0
         && variants == 1
         && segments == 0
         && variant != null
-        && text.contains("#EXT-X-STREAM-INF:")
+        && hasVariants
         && !text.contains("#EXT-X-MEDIA:")
         && !text.contains("#EXT-X-SESSION-")) {
       Fetch fetch = new Fetch();
       try {
-        Response child = fetch.open(variant.url, null);
-        if (child.code() == 200) return playlist(child, 1);
+        Opening.ListData child = data.child;
+        if (child == null || !variant.url.equals(child.url)) {
+          long sent = Opening.now();
+          Response res = fetch.open(variant.url, null);
+          child = res.code() == 200 ? Opening.read(res, 1, sent, Opening.now()) : null;
+        }
+        if (child != null) {
+          byte[] result = playlist(child, 1);
+          data.vod = child.vod;
+          return result;
+        }
       } catch (IOException e) {
         log("variant " + brief(e));
       } finally {
@@ -1537,6 +1592,8 @@ public final class Relay implements Runnable {
 
   private void shutdown() {
     this.closed = true;
+    Opening pendingList = opening;
+    if (pendingList != null) pendingList.cancel();
     this.ready.countDown();
     this.preload.shutdownNow();
     closeWindow();
