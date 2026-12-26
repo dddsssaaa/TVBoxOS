@@ -75,6 +75,41 @@ public final class Relay implements Runnable {
   private volatile ServerSocket server;
   private volatile String source;
   private int working;
+  private long resumeMs;
+  private volatile long offsetMs, durationMs;
+  private volatile long requested = -1, served = -1;
+  private volatile boolean tailDelivered;
+  private volatile long lastResponseNs;
+
+  static Relay active(MediaPlayer player) {
+    synchronized (live) {
+      return live.get(player);
+    }
+  }
+
+  public static long duration(MediaPlayer mp) {
+    Relay r = active(mp);
+    return r == null ? 0 : r.durationMs;
+  }
+
+  public static long offset(MediaPlayer mp) {
+    Relay r = active(mp);
+    return r == null ? 0 : r.offsetMs;
+  }
+
+  static String stats(MediaPlayer mp) {
+    Relay r = active(mp);
+    if (r == null) return "no-relay";
+    return "req="
+        + r.requested
+        + " served="
+        + r.served
+        + " tail="
+        + r.tailDelivered
+        + " idleMs="
+        + (r.lastResponseNs == 0 ? -1 : (System.nanoTime() - r.lastResponseNs) / 1000000);
+  }
+
   private static final Pattern ATTR = Pattern.compile("(\\bURI=\")([^\"]+)(\")");
   private static final Pattern RANGE = Pattern.compile("bytes=([0-9]{0,16})-([0-9]{0,16})");
   private static final Map<MediaPlayer, Relay> live = new WeakHashMap<>();
@@ -447,6 +482,12 @@ public final class Relay implements Runnable {
   public static void attach(
       MediaPlayer mediaPlayer, Context context, Uri uri, Map<String, String> map)
       throws IOException {
+    attach(mediaPlayer, context, uri, map, 0);
+  }
+
+  public static void attach(
+      MediaPlayer mediaPlayer, Context context, Uri uri, Map<String, String> map, long resume)
+      throws IOException {
     detach(mediaPlayer);
     String address = uri.toString();
     HttpUrl httpUrl =
@@ -469,6 +510,7 @@ public final class Relay implements Runnable {
       return;
     }
     Relay relay = new Relay(httpUrl, map, context);
+    relay.resumeMs = resume;
     synchronized (live) {
       live.put(mediaPlayer, relay);
     }
@@ -987,11 +1029,41 @@ public final class Relay implements Runnable {
     Track track = null;
     long sequence = 0;
     boolean nextVariant = false, encrypted = false;
+    // Trim only simple, finite TS playlists. Keep original upstream sequence numbers
+    // on Item; only the local player's rewritten view starts at zero.
+    boolean windowed =
+        resumeMs >= 10000
+            && compact
+            && !text.contains("#EXT-X-STREAM-INF")
+            && !text.contains("#EXT-X-MAP")
+            && !text.contains("#EXT-X-START")
+            && !text.contains("#EXT-X-DISCONTINUITY-SEQUENCE")
+            && (playerHls || !text.contains("#EXT-X-KEY"));
+    double elapsed = 0;
+    int firstInf = -1, cut = -1, infCount = 0, startIndex = 0;
+    long offset = 0;
     String line;
     while ((line = lines.readLine()) != null) {
       line = line.trim();
       if (line.isEmpty()) continue;
       if (line.startsWith("#")) {
+        if (line.startsWith("#EXTINF:")) {
+          if (firstInf < 0) firstInf = out.length();
+          if (windowed && elapsed * 1000 <= resumeMs) {
+            cut = out.length();
+            startIndex = segments;
+            offset = Math.round(elapsed * 1000);
+          }
+          int comma = line.indexOf(',');
+          try {
+            double secs = Double.parseDouble(line.substring(8, comma < 0 ? line.length() : comma));
+            if (secs > 0 && secs < 86400) {
+              elapsed += secs;
+              infCount++;
+            }
+          } catch (NumberFormatException ignored) {
+          }
+        }
         if (line.startsWith("#EXT-X-STREAM-INF:")) nextVariant = true;
         if (playerHls && line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
           try {
@@ -1038,13 +1110,13 @@ public final class Relay implements Runnable {
       } else if (compact
           && !nextVariant
           && (playerHls || (!line.contains(".m3u8") && !line.contains(".M3U8")))) {
-        Item segment = lazySegment(base, line, out, segments < 2);
+        Item segment = lazySegment(base, line, out, !windowed && segments < 2);
         segment.encrypted = encrypted || track != null;
         segment.track = track;
         segment.number = sequence++;
         if (previous != null) previous.next = segment;
         if (segments == 0) first = segment;
-        if (segments == 1) stage(first);
+        if (segments == 1 && !windowed) stage(first);
         segments++;
         previous = segment;
       } else {
@@ -1067,8 +1139,28 @@ public final class Relay implements Runnable {
         out.append(route).append('\n');
       }
     }
+    if (compact && variants == 0 && segments > 0 && infCount == segments) {
+      durationMs = Math.round(elapsed * 1000);
+      if (cut > firstInf
+          && firstInf >= 0
+          && resumeMs < durationMs - 1000
+          && resumeMs - offset <= 10000) {
+        out.delete(firstInf, cut);
+        int seq = out.indexOf("#EXT-X-MEDIA-SEQUENCE:");
+        if (seq >= 0 && seq < firstInf)
+          out.replace(seq, out.indexOf("\n", seq), "#EXT-X-MEDIA-SEQUENCE:0");
+        for (int i = 0; i < startIndex && first != null; i++) first = first.next;
+        offsetMs = offset;
+        log("resume offset=" + offset + " total=" + durationMs);
+      }
+    }
     if (first != null) {
-      if (segments == 1) stage(first);
+      if (windowed) {
+        first.front = true;
+        if (first.next != null) first.next.front = true;
+        stage(first);
+      }
+      if (segments == 1 && !windowed) stage(first);
       else if (first.next != null) stage(first.next);
     }
     log(
@@ -1252,18 +1344,24 @@ public final class Relay implements Runnable {
   private void serveTrack(Item item, boolean head, String range, OutputStream out)
       throws IOException {
     Frames frames;
+    if (!head) requested = item.number;
     try {
       frames = acquire(item, true);
     } catch (Exception e) {
-      if (!closed) log("HLS input failed " + brief(e));
+      if (!closed) log("HLS input failed seq=" + item.number + " " + brief(e));
       fail(out, 502);
       return;
     }
     try {
       if (!head) warmTrack(item.next);
       frames.play(out, head, range);
+      if (!head && (range == null || range.equals("bytes=0-"))) {
+        lastResponseNs = System.nanoTime();
+        served = item.number;
+        tailDelivered = item.next == null;
+      }
     } catch (IOException e) {
-      if (!closed && item.front) log("player probe ended, retaining TS");
+      if (!closed) log("player closed TS seq=" + item.number);
     } finally {
       synchronized (sessionLock) {
         if (--frames.refs == 0 && frames.retired) frames.clear();

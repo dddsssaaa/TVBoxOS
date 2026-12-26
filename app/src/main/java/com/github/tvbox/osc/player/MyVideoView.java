@@ -28,6 +28,27 @@ public class MyVideoView extends VideoView {
         super.setPlayState(state);
     }
 
+    @Override
+    protected void setOptions() {
+        super.setOptions();
+        if (mMediaPlayer instanceof haier.v4.HaierPlayer)
+            ((haier.v4.HaierPlayer) mMediaPlayer).resumeAt(mCurrentPosition);
+    }
+
+    @Override
+    public void onCompletion() {
+        if (!haier.routes.Router.completed(this)) super.onCompletion();
+    }
+
+    @Override
+    public void seekTo(long pos) {
+        if (mCurrentPlayState != STATE_PREPARED && mMediaPlayer instanceof haier.v4.HaierPlayer) {
+            haier.v4.HaierPlayer player = (haier.v4.HaierPlayer) mMediaPlayer;
+            if (player.needsWindow(pos, mCurrentPosition) && haier.routes.Router.seek(this, pos)) return;
+        }
+        super.seekTo(pos);
+    }
+
     public AbstractPlayer getMediaPlayer() {
         return mMediaPlayer;
     }

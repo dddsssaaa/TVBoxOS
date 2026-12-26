@@ -69,6 +69,14 @@ public class Smoke {
       String[] full = get(many, "GET", null, 200).split("\n");
       check(full.length == 8468);
       check(get(new URL(many, full[8466]), "GET", null, 200).equals("0123456789"));
+      Relay.attach(
+          player, new Context(), Uri.parse("https://origin.invalid/many.m3u8"), null, 4073400L);
+      URL resumed = new URL(player.url);
+      String[] partial = get(resumed, "GET", null, 200).split("\n");
+      check(Relay.offset(player) == 4072000L);
+      check(Relay.duration(player) == 16928000L);
+      check(partial.length == full.length - 2 * 1018);
+      check(get(new URL(resumed, partial[4]), "GET", null, 200).equals("0123456789"));
       URL secure = start(player, "protected.m3u8");
       String[] playlist = get(secure, "GET", null, 200).split("\n");
       check(playlist.length == 6);

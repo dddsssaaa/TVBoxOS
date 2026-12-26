@@ -20,6 +20,46 @@ public final class HaierPlayer extends AndroidMediaPlayer {
   }
 
   private final Context app;
+  private long resumeMs;
+
+  public void resumeAt(long pos) {
+    resumeMs = pos;
+  }
+
+  public long offset() {
+    return Relay.offset(mMediaPlayer);
+  }
+
+  public boolean needsWindow(long pos, long current) {
+    return pos >= 0
+        && (pos < offset()
+            || (Relay.duration(mMediaPlayer) > pos && Math.abs(pos - current) > 60000));
+  }
+
+  public String stats() {
+    return Relay.stats(mMediaPlayer);
+  }
+
+  @Override
+  public long getDuration() {
+    long full = Relay.duration(mMediaPlayer);
+    return full > 0 ? full : super.getDuration();
+  }
+
+  @Override
+  public long getCurrentPosition() {
+    return offset() + Math.max(0, super.getCurrentPosition());
+  }
+
+  @Override
+  public void seekTo(long time) {
+    long local = Math.max(0, time - offset());
+    if (offset() > 0 && local < 10000 && resumeMs == time) {
+      resumeMs = 0;
+      return;
+    }
+    super.seekTo(local);
+  }
 
   private HaierPlayer(Context context) {
     super(context);
@@ -30,7 +70,7 @@ public final class HaierPlayer extends AndroidMediaPlayer {
   public void setDataSource(String path, Map<String, String> headers) {
     Trace.source();
     try {
-      Relay.attach(mMediaPlayer, app, Uri.parse(path), headers);
+      Relay.attach(mMediaPlayer, app, Uri.parse(path), headers, resumeMs);
     } catch (Exception e) {
       Trace.failed();
       mPlayerEventListener.onError();
@@ -58,6 +98,16 @@ public final class HaierPlayer extends AndroidMediaPlayer {
   @Override
   public void onPrepared(MediaPlayer mp) {
     Trace.prepared();
+    try {
+      Trace.route(
+          "clock native="
+              + super.getDuration()
+              + " total="
+              + getDuration()
+              + " offset="
+              + offset());
+    } catch (RuntimeException ignored) {
+    }
     super.onPrepared(mp);
     if (Build.VERSION.SDK_INT < 16) Trace.compat();
   }

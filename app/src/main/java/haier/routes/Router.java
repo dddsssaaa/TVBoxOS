@@ -14,9 +14,11 @@ import com.github.tvbox.osc.player.MyVideoView;
 import com.github.tvbox.osc.ui.activity.*;
 import com.github.tvbox.osc.viewmodel.SourceViewModel;
 import haier.diag.Trace;
+import haier.v4.HaierPlayer;
 import java.util.*;
 import java.util.concurrent.*;
 import okhttp3.*;
+import xyz.doikki.videoplayer.player.VideoView;
 
 public final class Router {
   private static final Handler ui = new Handler(Looper.getMainLooper());
@@ -35,10 +37,11 @@ public final class Router {
   private final SharedPreferences prefs;
   private Line now;
   private int siteIndex, serial = 0;
-  private boolean again, playing, done, remembered;
+  private boolean again, playing, done;
   private SourceViewModel vm;
   private String site, progress, subtitle;
-  private long firstPosition = -1;
+  private final Recovery clock = new Recovery();
+  private final String resumeKey;
   private Runnable tick;
 
   private static void log(String s) {
@@ -134,6 +137,12 @@ public final class Router {
     now = picked;
     ep = picked.episode;
     prefKey = key(video, ep);
+    resumeKey =
+        "time|"
+            + prefKey
+            + (match(video.seriesMap.get(picked.flag), ep) == picked.index
+                ? ""
+                : "|" + picked.flag + "|" + picked.index);
     nativeLines = options(video, picked, prefs.getString(prefKey, ""));
     String best = prefs.getString(prefKey + ".site", "");
     if (title != null && title.length() <= 100 && year > 0 && !ep.isEmpty()) {
@@ -158,7 +167,8 @@ public final class Router {
       String flag,
       String progress,
       String url,
-      String sub) {
+      String sub,
+      boolean reset) {
     if (!BuildConfig.HAIER) {
       vm.getPlay(site, flag, progress, url, sub);
       return;
@@ -182,6 +192,8 @@ public final class Router {
         }
         r = new Router(o, cur, site);
         live = r;
+        if (reset) r.prefs.edit().remove(r.resumeKey).apply();
+        else r.clock.restore(r.prefs.getLong(r.resumeKey, 0));
       }
       r.again = false;
       r.vm = vm;
@@ -220,7 +232,7 @@ public final class Router {
     attempted.add(now.url);
     final int turn = ++serial;
     playing = false;
-    firstPosition = -1;
+
     log(
         "try "
             + attempted.size()
@@ -269,47 +281,145 @@ public final class Router {
   private void dispatch(String target) {
     playing = true;
     final int turn = serial;
-    final long since = SystemClock.elapsedRealtime();
-    vm.getPlay(site, now.flag, progress, target, subtitle);
+    clock.start(SystemClock.elapsedRealtime());
     tick =
         new Runnable() {
           public void run() {
             if (!valid() || turn != serial || !playing) return;
             MyVideoView view = owner.routePlayer();
-            try {
-              if (view != null && view.isPlaying()) {
-                long pos = view.getCurrentPosition();
-                if (firstPosition < 0) firstPosition = pos;
-                else if (pos > firstPosition + 300) {
-                  remembered = true;
-                  prefs
-                      .edit()
-                      .putString(prefKey, now.flag)
-                      .putString(prefKey + ".site", backupSite(now.flag))
-                      .apply();
-                  log("success " + safe(now.flag) + " advancing");
-                  return;
+            long time = SystemClock.elapsedRealtime();
+            int state = view == null ? VideoView.STATE_IDLE : view.getCurrentPlayState();
+            if (state == VideoView.STATE_PAUSED || !activity.hasWindowFocus()) {
+              clock.lastMove = time;
+            } else {
+              if (state == VideoView.STATE_PLAYING
+                  || state == VideoView.STATE_BUFFERING
+                  || state == VideoView.STATE_BUFFERED) {
+                try {
+                  if (clock.sample(time, view.getCurrentPosition(), view.getDuration())) {
+                    prefs
+                        .edit()
+                        .putString(prefKey, now.flag)
+                        .putString(prefKey + ".site", backupSite(now.flag))
+                        .apply();
+                    log(
+                        "success "
+                            + safe(now.flag)
+                            + " advancing pos="
+                            + clock.position
+                            + " total="
+                            + clock.duration);
+                    checkpoint();
+                  }
+                } catch (IllegalStateException ignored) {
                 }
+                if (clock.advancing && time - clock.savedAt >= 12000) checkpoint();
               }
-            } catch (RuntimeException ignored) {
+              if (clock.expired(time)) {
+                problem(clock.advancing ? "stall" : "startup-timeout");
+                return;
+              }
             }
-            if (SystemClock.elapsedRealtime() - since < 90000) ui.postDelayed(this, 1300);
+            if (turn == serial && playing) ui.postDelayed(this, 1000);
           }
         };
-    ui.postDelayed(tick, 1200);
+    ui.postDelayed(tick, 1000);
+    vm.getPlay(site, now.flag, progress, target, subtitle);
   }
 
-  public static boolean failure(final Host o) {
-    final Router r = live;
-    if (r == null || r.owner != o || r.remembered || r.done) return false;
-    final int turn = r.serial;
+  private void checkpoint() {
+    if (clock.position <= 0) return;
+    prefs.edit().putLong(resumeKey, clock.position).apply();
+    clock.savedAt = SystemClock.elapsedRealtime();
+  }
+
+  public static long resume(Host o, String key, long cached) {
+    Router r = live;
+    if (r == null || r.owner != o || !r.valid() || !r.progress.equals(key)) return cached;
+    if (r.clock.target <= 0) r.clock.restore(cached);
+    if (r.clock.target > 0) log("resume " + safe(r.now.flag) + " at=" + r.clock.target);
+    return r.clock.target;
+  }
+
+  public static void finishEpisode(Host o) {
+    Router r = live;
+    if (r == null || r.owner != o || !r.valid()) return;
+    r.playing = false;
+    r.prefs.edit().remove(r.resumeKey).apply();
+    stop();
+  }
+
+  public static boolean completed(MyVideoView view) {
+    Router r = live;
+    if (r == null || r.owner.routePlayer() != view || !r.valid()) return false;
+    if (!r.playing) return true;
+    if (r.clock.duration <= 0) {
+      try {
+        r.clock.duration = view.getDuration();
+      } catch (IllegalStateException ignored) {
+      }
+    }
+    if (r.clock.earlyEnd()) {
+      r.problem("early-end");
+      return true;
+    }
+    finishEpisode(r.owner);
+    return false;
+  }
+
+  public static boolean seek(MyVideoView view, long pos) {
+    Router r = live;
+    if (r == null || r.owner.routePlayer() != view || !r.valid() || !r.playing) return false;
+    r.clock.restore(Math.max(1, pos));
+    r.restart("seek", true);
+    return true;
+  }
+
+  public static boolean failure(Host o) {
+    Router r = live;
+    if (r == null || r.owner != o || !r.valid()) return false;
+    if (r.playing) r.problem("player");
+    return true;
+  }
+
+  private void problem(String reason) {
+    boolean retry = clock.interrupt();
+    checkpoint();
+    restart(reason, retry);
+  }
+
+  private void restart(final String reason, final boolean retry) {
+    playing = false;
+    final int turn = ++serial;
+    if (tick != null) ui.removeCallbacks(tick);
+    MyVideoView view = owner.routePlayer();
+    Object player = view == null ? null : view.getMediaPlayer();
+    log(
+        reason
+            + " "
+            + safe(now.flag)
+            + " pos="
+            + clock.position
+            + " total="
+            + clock.duration
+            + " target="
+            + clock.target
+            + " retry="
+            + retry
+            + (player instanceof HaierPlayer ? " " + ((HaierPlayer) player).stats() : ""));
+    // Never release MediaPlayer inside its own completion callback.
     ui.post(
         new Runnable() {
           public void run() {
-            if (r.valid() && turn == r.serial && r.playing) r.advance("player");
+            if (!valid() || serial != turn) return;
+            if (retry) {
+              if (!"seek".equals(reason))
+                Toast.makeText(activity, "播放中断，正在原线路续播", Toast.LENGTH_SHORT).show();
+              again = true;
+              owner.play(false);
+            } else advance(reason);
           }
         });
-    return true;
   }
 
   private final Map<String, String> backupSources = new HashMap<String, String>();
@@ -416,6 +526,7 @@ public final class Router {
 
   private static void stop() {
     Router r = live;
+    if (r != null && r.playing && r.clock.advancing) r.checkpoint();
     live = null;
     if (r != null) {
       r.done = true;

@@ -236,6 +236,7 @@
 -keepclassmembers class com.github.tvbox.osc.bean.VodInfo {
     java.lang.String id;
     java.lang.String sourceKey;
+    java.lang.String playFlag;
 }
 -keepclassmembers class com.github.tvbox.osc.ui.fragment.PlayFragment {
     *** mVideoView;
@@ -243,4 +244,13 @@
 }
 -keepclassmembers class xyz.doikki.videoplayer.player.VideoView {
     public int getCurrentPlayState();
+    public long getCurrentPosition();
+    public long getDuration();
+    public void onError();
+    public void onCompletion();
+    public void seekTo(long);
+}
+-keepclassmembers class com.github.tvbox.osc.player.MyVideoView {
+    public void onCompletion();
+    public void seekTo(long);
 }

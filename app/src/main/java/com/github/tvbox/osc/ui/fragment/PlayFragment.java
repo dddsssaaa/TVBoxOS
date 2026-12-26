@@ -201,13 +201,14 @@ public class PlayFragment extends BaseLazyFragment implements haier.routes.Route
 
             @Override
             public long getSavedProgress(String url) {
-                return PlayFragment.this.getSavedProgress(url);
+                return haier.routes.Router.resume(PlayFragment.this, url, PlayFragment.this.getSavedProgress(url));
             }
         };
         mVideoView.setProgressManager(progressManager);
         mController.setListener(new VodController.VodControlListener() {
             @Override
             public void playNext(boolean rmProgress) {
+                if (rmProgress) haier.routes.Router.finishEpisode(PlayFragment.this);
                 String preProgressKey = progressKey;
                 PlayFragment.this.playNext(rmProgress);
                 if (rmProgress && preProgressKey != null)
@@ -1057,7 +1058,7 @@ public class PlayFragment extends BaseLazyFragment implements haier.routes.Route
             mController.showParse(false);
             return;
         }
-        haier.routes.Router.start(this, sourceViewModel, sourceKey, mVodInfo.playFlag, progressKey, vs.url, subtitleCacheKey);
+        haier.routes.Router.start(this, sourceViewModel, sourceKey, mVodInfo.playFlag, progressKey, vs.url, subtitleCacheKey, reset);
     }
 
     private String playSubtitle;

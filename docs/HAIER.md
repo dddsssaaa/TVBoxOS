@@ -1,4 +1,4 @@
-# 海尔 Android 4.0.4 播放适配 · V4.51-src
+# 海尔 Android 4.0.4 播放适配 · V4.52
 
 [海尔分支](https://github.com/dddsssaaa/TVBoxOS/tree/haier-api15) · [构建记录](https://github.com/dddsssaaa/TVBoxOS/actions) · [上游基线](https://github.com/rbqvq/TVBoxOS/tree/3c6b948573fb3a9f35af8997e59065b1c500da07)
 
@@ -10,7 +10,9 @@
 - V4 至 V4.3 的电视内 HLS 中转见 [Relay.java](../app/src/main/java/haier/v4/Relay.java)。根据此前修改版中的自有类反编译结果和 smali 恢复了 Java 实现，接入 [HaierPlayer](../app/src/main/java/haier/v4/HaierPlayer.java)。历史试验包、反编译出的第三方库和整份 smali 目录没有纳入本分支。
 - V4.43 保留详情页小窗自动播放、SurfaceView 和全屏切换。入口在 PlayerHelper、DetailActivity、PlayFragment 和 PlayActivity。
 - V4.50 至 V4.51 的选线、页面解析和验证见 [routes](../app/src/main/java/haier/routes)。支持无指定外部解析器的类型 0/1 接口。优先记住同集播放进度已推进的线路，其次优先直链。手选网页线路时先检查页面中的媒体地址，无法确认时保留原网页流程。
-- 起播失败后先找同站未试过的同集直链，再查最多三个可搜索的 HTTPS JSON 站点，最后尝试剩余可用网页。跨站要求规范化片名、年份和集数匹配，并核对导演或至少两名演员。不会按固定站名轮换。已确认正常播放后的中途卡顿不触发这一轮自动换线。
+- 起播失败后先找同站未试过的同集直链，再查最多三个可搜索的 HTTPS JSON 站点，最后尝试剩余可用网页。跨站要求规范化片名、年份和集数匹配，并核对导演或至少两名演员。不会按固定站名轮换。
+- V4.52 按同一来源、影片和集数共享断点。确认进度推进后每 12 秒记录一次，离开和断流时追加保存。提前结束、播放器报错或前台进度停滞 24 秒时，先回退约 3 秒在原线路重连一次。重连失败或再次中断则按上述规则找同集备用线路，超过上次中断位置 30 秒后恢复一次重连机会。暂停和失去焦点期间不计入卡顿时间。正常片尾、跳片尾和明确重新播放时清理共享断点。
+- 对适用的点播 HLS 清单，按分片时长从断点附近重新生成本机播放列表。界面时长和进度仍使用整片时间。不同站点的剪辑差异会造成画面偏移。其它格式仍需播放器支持定位。
 - [诊断代码](../app/src/main/java/haier/diag) 和 [测试工具](../tools) 独立存放。海尔网络模块使用 [curl 提供的 Mozilla CA 快照](https://curl.se/docs/caextract.html)（2026-12-03），更新时请核对来源和摘要。
 
 ## 打包和安装
@@ -58,6 +60,8 @@ adb install -r Haier.apk
 
 ```sh
 adb shell am instrument -w -e source "$SITE_KEY" -e id "$VIDEO_ID" com.github.tvbox.haierdiag.test45/.RouteCheck
+# 可选，指定毫秒位置，依次模拟提前结束和播放器错误，检查原线重连和换源后的进度
+adb shell am instrument -w -e source "$SITE_KEY" -e id "$VIDEO_ID" -e position "$POSITION_MS" com.github.tvbox.haierdiag.test45/.RouteCheck
 adb uninstall com.github.tvbox.haierdiag.test45
 ```
 
@@ -81,3 +85,9 @@ Release 只记录本地海尔诊断日志。可选的局域网调试仅在可信
 | 跨站换线 | 模拟 360zy 起播失败，匹配到巨量 jlm3u8。进度推进，后续截图看到了片头和正片。详情来源保留 360，实际线路在下方标出 |
 
 两次模拟只触发起播失败回调，备用线路的查询、选择和播放均走应用实际流程。部分起播初期的截图为黑屏。本轮没有验收声音、音画同步、长时间播放、所有线路耗尽和连续剧连播。站点可用性随时间和网络变化。
+
+## V4.52 断流验证
+
+- 一次长片播放中，原厂播放器报告约 4,126 秒，同次请求的完整 HLS 清单时长约 8,540 秒。原厂播放器在中段也可能发出正常结束事件。现在使用整份点播清单判断是否到达片尾。
+- Android 4.0.4 真机测试在约 1:07:50 模拟提前结束，360zy 重新起播并推进至 1:07:51。再次模拟播放错误后，应用自动匹配巨量的 jlm3u8，时间再次推进至 1:07:51，截图确认有画面。两个故障由独立测试组件触发，网络、换源、解码和进度采样均使用实际播放流程。
+- 测试不覆盖整片长时间连续播放或不同剪辑的逐帧对齐。原厂播放器内部截断的具体条件尚未证实。

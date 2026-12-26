@@ -183,13 +183,14 @@ public class PlayActivity extends BaseActivity implements haier.routes.Router.Ho
 
             @Override
             public long getSavedProgress(String url) {
-                return PlayActivity.this.getSavedProgress(url);
+                return haier.routes.Router.resume(PlayActivity.this, url, PlayActivity.this.getSavedProgress(url));
             }
         };
         mVideoView.setProgressManager(progressManager);
         mController.setListener(new VodController.VodControlListener() {
             @Override
             public void playNext(boolean rmProgress) {
+                if (rmProgress) haier.routes.Router.finishEpisode(PlayActivity.this);
                 String preProgressKey = progressKey;
                 PlayActivity.this.playNext(rmProgress);
                 if (rmProgress && preProgressKey != null)
@@ -1012,7 +1013,7 @@ public class PlayActivity extends BaseActivity implements haier.routes.Router.Ho
             mController.showParse(false);
             return;
         }
-        haier.routes.Router.start(this, sourceViewModel, sourceKey, mVodInfo.playFlag, progressKey, vs.url, subtitleCacheKey);
+        haier.routes.Router.start(this, sourceViewModel, sourceKey, mVodInfo.playFlag, progressKey, vs.url, subtitleCacheKey, reset);
     }
 
     private String playSubtitle;
