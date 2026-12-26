@@ -163,8 +163,13 @@ final class Net {
   }
 
   Response request(HttpUrl url) throws IOException {
+    return request(url, false);
+  }
+
+  private Response request(HttpUrl url, boolean retry) throws IOException {
     if (url == null || cancelled) throw new IOException("cancelled");
     Call c = CLIENT.newCall(new Request.Builder().url(url).header("Accept", "*/*").build());
+    if (retry) c.timeout().timeout(4, TimeUnit.SECONDS);
     pending = c;
     if (cancelled) c.cancel();
     return c.execute();
@@ -209,10 +214,23 @@ final class Net {
 
   String check(String url, Executor worker) {
     long start = System.nanoTime() / 1000000L;
+    try {
+      String result = probe(url, worker, false);
+      if (!"timeout".equals(result) || cancelled || Thread.currentThread().isInterrupted())
+        return result;
+      Trace.route("probe timeout retry");
+      return probe(url, worker, true);
+    } finally {
+      Trace.route("probe ms=" + (System.nanoTime() / 1000000L - start));
+    }
+  }
+
+  private String probe(String url, Executor worker, boolean retry) {
+    long start = System.nanoTime() / 1000000L;
     Response r = null;
     try {
       HttpUrl original = HttpUrl.parse(url);
-      r = request(original);
+      r = request(original, retry);
       long headers = System.nanoTime() / 1000000L;
       int code = r.code();
       if (!r.isSuccessful()) return "http" + code;
@@ -243,12 +261,15 @@ final class Net {
     } catch (SSLException e) {
       Trace.route("tls " + reason(e));
       return "tls";
+    } catch (InterruptedIOException e) {
+      return e instanceof java.net.SocketTimeoutException || "timeout".equals(e.getMessage())
+          ? "timeout"
+          : "network";
     } catch (Exception e) {
       return "network";
     } finally {
       if (r != null) r.close();
       pending = null;
-      Trace.route("probe ms=" + (System.nanoTime() / 1000000L - start));
     }
   }
 

@@ -83,6 +83,28 @@ public class Smoke {
     check(get(start(player, "many.m3u8"), "GET", null, 200).split("\n").length == 8468);
   }
 
+  private static void replayChecks(MediaPlayer player) throws Exception {
+    URL list = start(player, "replay.m3u8");
+    String[] rows = get(list, "GET", null, 200).split("\n");
+    String expected = new String(Router.fixture(), StandardCharsets.US_ASCII);
+    for (int i : new int[] {0, 1, 0, 2, 3, 1, 0, 2, 3, 4, 5}) {
+      check(get(new URL(list, rows[4 + 2 * i]), "GET", null, 200).equals(expected));
+      check(Router.loads.get(i) == 1);
+    }
+    check(get(new URL(list, rows[4]), "GET", null, 200).equals(expected));
+    check(Router.loads.get(0) == 2);
+    for (int i = 6; i <= 9; i++) {
+      Context ctx = new Context();
+      ctx.memory.low = i >= 8;
+      Relay.attach(player, ctx, Uri.parse("https://origin.invalid/fault" + i + ".m3u8"), null);
+      URL src = new URL(player.url);
+      URL piece = new URL(src, get(src, "GET", null, 200).split("\n")[3]);
+      int status = i == 7 ? 502 : i == 8 ? 403 : 200;
+      check(get(piece, "GET", null, status).equals(status == 200 ? "0123456789" : ""));
+      check(Router.loads.get(i) == (i == 8 ? 1 : 2));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     MediaPlayer player = new MediaPlayer();
     File dir = new File("test-cache");
@@ -94,6 +116,7 @@ public class Smoke {
       check(get(mp4, "GET", null, 200).equals("0123456789"));
       check(get(mp4, "GET", "bytes=2-4", 206).equals("234"));
       haier.v4.DiskProbe.exercise(dir);
+      replayChecks(player);
       for (String file : new String[] {"large.m3u8", "unknown.m3u8"}) {
         URL src = start(player, file);
         String[] items = get(src, "GET", null, 200).split("\n");
@@ -104,6 +127,9 @@ public class Smoke {
         check(get(firstItem, "HEAD", null, 200).isEmpty());
         check(get(firstItem, "GET", null, 200).length() == 5242880);
         check(get(new URL(src, items[5]), "GET", null, 200).length() == 10);
+        check(dir.list().length == 1);
+        check(get(firstItem, "GET", "bytes=0-2", 206).equals("zzz"));
+        Relay.detach(player);
         check(dir.list().length == 0);
       }
       Context fullDisk =

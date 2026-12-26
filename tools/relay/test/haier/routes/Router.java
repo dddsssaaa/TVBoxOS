@@ -4,6 +4,8 @@ import java.io.IOException;
 import okhttp3.*;
 
 public final class Router {
+  public static final java.util.concurrent.atomic.AtomicIntegerArray loads =
+      new java.util.concurrent.atomic.AtomicIntegerArray(10);
   public static final java.util.concurrent.CountDownLatch parallel =
       new java.util.concurrent.CountDownLatch(2);
   public static final java.util.concurrent.atomic.AtomicInteger pressureLoads =
@@ -64,6 +66,39 @@ public final class Router {
                   .protocol(Protocol.HTTP_1_1)
                   .code(200)
                   .message("OK");
+          if (path.equals("/replay.m3u8")) {
+            StringBuilder list =
+                new StringBuilder(
+                    "#EXTM3U\n"
+                        + "#EXT-X-TARGETDURATION:6\n"
+                        + "#EXT-X-MEDIA-SEQUENCE:153\n"
+                        + "#EXT-X-KEY:METHOD=AES-128,URI=\"asset.key\",IV=0x0000000000000000000000000000002a\n");
+            for (int i = 0; i < 6; i++) list.append("#EXTINF:6,\nreplay").append(i).append(".ts\n");
+            return response
+                .body(ResponseBody.create(null, list.append("#EXT-X-ENDLIST\n").toString()))
+                .build();
+          }
+          if (path.startsWith("/replay") && path.endsWith(".ts")) {
+            int index = path.charAt(7) - '0';
+            loads.incrementAndGet(index);
+            return response.body(ResponseBody.create(null, segment(fixture()))).build();
+          }
+          if (path.startsWith("/fault")) {
+            int i = path.charAt(6) - '0';
+            if (path.endsWith(".m3u8"))
+              return response
+                  .body(
+                      ResponseBody.create(
+                          null,
+                          "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nfault"
+                              + i
+                              + ".ts\n#EXT-X-ENDLIST\n"))
+                  .build();
+            int count = loads.incrementAndGet(i);
+            if (i == 7 || (i == 6 || i == 9) && count == 1)
+              throw new java.net.SocketTimeoutException();
+            if (i == 8) response.code(403);
+          }
           if (path.equals("/large.m3u8") || path.equals("/unknown.m3u8")) {
             String first = path.equals("/large.m3u8") ? "large.ts" : "unknown.ts";
             return response

@@ -17,6 +17,7 @@ import java.io.StringReader;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -77,6 +78,10 @@ public final class Relay implements Runnable {
 
   // All in-flight reservations and retained buffers share one limit per session.
   private final Set<Item> wanted = new HashSet<>();
+  // Old MStar players seek back to the first TS after probing the next one.
+  // Only real GETs enter this list. The frames still belong to window.
+  private final ArrayList<Item> recent = new ArrayList<>(3);
+  private Item lastDemand;
   private volatile int budget;
   private Item startup;
   private volatile Item focus;
@@ -152,6 +157,7 @@ public final class Relay implements Runnable {
   private class Fetch {
     volatile Call call;
     Response res;
+    long deadline;
 
     private Fetch() {}
 
@@ -169,6 +175,18 @@ public final class Relay implements Runnable {
 
     Response open(HttpUrl url, String range) throws IOException {
       return open(url, range, false);
+    }
+
+    // Direct streams can retry the request only before committing local headers.
+    Response openSegment(Item item, String range) throws IOException {
+      try {
+        return open(item.resolve(), range);
+      } catch (SocketTimeoutException timeout) {
+        close();
+        if (!item.vodSegment || !retryPause(item, true)) throw timeout;
+        deadline = ms() + 6000;
+        return open(item.resolve(), range);
+      }
     }
 
     Response open(HttpUrl url, String range, boolean requireHttps) throws IOException {
@@ -201,6 +219,11 @@ public final class Relay implements Runnable {
           }
         }
         this.call = Network.client.newCall(request.build());
+        if (deadline != 0) {
+          long remaining = deadline - ms();
+          if (remaining <= 0) throw new SocketTimeoutException("retry deadline");
+          call.timeout().timeout(remaining, TimeUnit.MILLISECONDS);
+        }
         Relay.this.calls.add(this.call);
         if (Relay.this.closed) {
           throw new IOException("stopped");
@@ -234,6 +257,7 @@ public final class Relay implements Runnable {
     final byte[] prefix = new byte[377];
     final ArrayList<byte[]> pieces;
     int refs;
+    boolean requestedBefore;
     boolean retired;
     int size;
 
@@ -278,6 +302,11 @@ public final class Relay implements Runnable {
     void reserve(long bytes) throws IOException {
       if (bytes > SegmentStore.MAX_FILE) throw new NoRoom();
       if (disk != null || bytes <= reserved) return;
+      if (bytes <= CAP && working + bytes - reserved > budget) {
+        synchronized (sessionLock) {
+          reclaimRecent(budget - (((int) bytes + 16383) & ~16383) + reserved);
+        }
+      }
       if (bytes > CAP
           || (!required
               && (bytes > 2L * BufferBudget.MIB || bytes - reserved + working > budget))) {
@@ -440,6 +469,7 @@ public final class Relay implements Runnable {
     long number;
     String relative;
     boolean scheduled;
+    volatile long failedUntil;
     boolean vodSegment;
     int duration;
     Track track;
@@ -543,10 +573,16 @@ public final class Relay implements Runnable {
         if (closed) throw new IOException("closed");
         Frames cached = window.get(item);
         if (cached != null) {
-          if (retain) cached.refs++;
+          if (retain) {
+            cached.refs++;
+            if (cached.requestedBefore)
+              log("replay hit seq=" + item.number + (cached.disk == null ? " ram" : " disk"));
+            cached.requestedBefore = true;
+          }
           return cached;
         }
         if (!retain && !wanted.contains(item)) return null;
+        if (ms() < item.failedUntil) throw new SocketTimeoutException("retry exhausted");
         if (retain && item.track == null) return null; // stream a plain miss
       }
       slots.acquire();
@@ -561,7 +597,10 @@ public final class Relay implements Runnable {
             if (closed) throw new IOException("closed");
             return null;
           }
-          if (retain) loaded.refs++;
+          if (retain) {
+            loaded.refs++;
+            loaded.requestedBefore = true;
+          }
           if (wanted.contains(item) && (loaded.disk != null || working <= budget))
             window.put(item, loaded);
           else retire(loaded);
@@ -573,12 +612,32 @@ public final class Relay implements Runnable {
     }
   }
 
-  // Called with sessionLock. Prefer to release segments behind the playhead.
+  // Called with sessionLock. No extra RAM pool. Leave at least two full file
+  // slots of the 48 MiB quota for the active window and new downloads.
+  private void reclaimRecent(int limit) {
+    int diskBytes = 0;
+    for (Map.Entry<Item, Frames> e : window.entrySet()) {
+      if (!wanted.contains(e.getKey()) && e.getValue().disk != null) diskBytes += e.getValue().size;
+    }
+    for (Item old : recent) {
+      if (wanted.contains(old)) continue;
+      Frames f = window.get(old);
+      if (f == null) continue;
+      if (f.disk != null) {
+        if (diskBytes <= SegmentStore.MAX_FILE) continue;
+        diskBytes -= f.size;
+      } else if (working <= limit) continue;
+      window.remove(old);
+      retire(f);
+    }
+  }
+
   private void trim(int limit, boolean force) {
+    reclaimRecent(limit);
     Iterator<Map.Entry<Item, Frames>> it = window.entrySet().iterator();
     while (it.hasNext()) {
       Map.Entry<Item, Frames> e = it.next();
-      if (!wanted.contains(e.getKey())
+      if ((!wanted.contains(e.getKey()) && (force || budget == 0 || !recent.contains(e.getKey())))
           || (e.getValue().disk == null && working > limit && (force || e.getKey() != focus))) {
         it.remove();
         retire(e.getValue());
@@ -595,12 +654,29 @@ public final class Relay implements Runnable {
     boolean lowDisk = sample >= 0 && store.low();
     synchronized (sessionLock) {
       if (closed) return;
+      // A probe of a recently served TS must not rewind the prefetch window.
+      // Otherwise, 0 -> 1 -> 0 discards the already downloaded fourth lookahead.
+      if (!opening
+          && !lowDisk
+          && budget > 0
+          && (sample < 0 || sample == budget)
+          && recent.contains(first)
+          && window.containsKey(first)) return;
       if (sample >= 0) {
         sampledAt = now;
         if (sample != budget || opening)
           log("buffer KiB=" + sample / 1024 + " ahead=" + BufferBudget.ahead(sample));
         budget = sample;
       }
+      if (!opening && first != lastDemand) {
+        recent.remove(first);
+        if (lastDemand != null && window.containsKey(lastDemand)) {
+          if (recent.size() == 3) recent.remove(0);
+          recent.add(lastDemand);
+        }
+        lastDemand = first;
+      }
+      if (budget == 0) recent.clear();
       focus = first;
       wanted.clear();
       int ahead = BufferBudget.ahead(budget);
@@ -784,6 +860,8 @@ public final class Relay implements Runnable {
       }
       this.window.clear();
       wanted.clear();
+      recent.clear();
+      lastDemand = null;
       startup = focus = null;
       sessionLock.notifyAll();
     }
@@ -872,7 +950,7 @@ public final class Relay implements Runnable {
         Fetch fetch = new Fetch();
         boolean replied = false;
         try {
-          Response upstream = fetch.open(item.resolve(), range);
+          Response upstream = fetch.openSegment(item, range);
           int status = upstream.code();
           if (status != 200 && status != 206) {
             log("upstream " + status + " " + name);
@@ -893,7 +971,9 @@ public final class Relay implements Runnable {
           header(
               out, status, mime, upstream.body().contentLength(), upstream.header("Content-Range"));
           if (!head) {
-            pipe(upstream.body().byteStream(), out);
+            if (startOfSegment && item.vodSegment && status == 200)
+              pipeSegment(item, upstream, out);
+            else pipe(upstream.body().byteStream(), out);
           }
           out.flush();
           return;
@@ -1020,11 +1100,43 @@ public final class Relay implements Runnable {
     return item;
   }
 
+  private boolean retryPause(Item item, boolean required) {
+    if (closed || (!required && item != focus)) return false;
+    try {
+      Thread.sleep(180);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
+    if (closed || (!required && (item != focus || !canWarm(item)))) return false;
+    log("timeout retry seq=" + item.number);
+    return true;
+  }
+
+  // At most one retry under the per-item lock. A waiting GET joins the same
+  // attempt. A failed retry must not turn into an immediate third direct GET.
   private Frames loadFrames(Item item, boolean retain) throws Exception {
+    try {
+      return loadOnce(item, retain, 0);
+    } catch (SocketTimeoutException failure) {
+      if (!retryPause(item, retain)) throw failure;
+      try {
+        Frames value = loadOnce(item, retain, ms() + 6000);
+        log("retry ready seq=" + item.number);
+        return value;
+      } catch (IOException e) {
+        if (!(e instanceof NoRoom)) item.failedUntil = ms() + 1500;
+        throw e;
+      }
+    }
+  }
+
+  private Frames loadOnce(Item item, boolean retain, long deadline) throws Exception {
     int n;
     long start = ms();
-    Cipher cipher = item.track == null ? null : mediaCipher(item);
+    Cipher cipher = item.track == null ? null : mediaCipher(item, deadline);
     Fetch fetch = new Fetch();
+    fetch.deadline = deadline;
     Frames frames = new Frames(item, retain);
     byte[] inputBytes = new byte[16384];
     byte[] outputBytes = cipher == null ? null : new byte[16448];
@@ -1188,8 +1300,8 @@ public final class Relay implements Runnable {
     Log.i(TAG, str);
   }
 
-  private Cipher mediaCipher(Item item) throws Exception {
-    byte[] materialBytes = sessionMaterial(item.track);
+  private Cipher mediaCipher(Item item, long deadline) throws Exception {
+    byte[] materialBytes = sessionMaterial(item.track, deadline);
     try {
       byte[] iv = item.track.iv;
       if (iv == null) {
@@ -1222,6 +1334,39 @@ public final class Relay implements Runnable {
       } else {
         outputStream.write(bArr, 0, i);
       }
+    }
+  }
+
+  // A plain cold miss still streams immediately. Keep a complete small reply
+  // only if it fits the current budget, without opening another disk writer.
+  private void pipeSegment(Item item, Response response, OutputStream out) throws IOException {
+    long length = response.body().contentLength();
+    InputStream in = response.body().byteStream();
+    if (length <= 0 || length > Math.min(budget, 2 * BufferBudget.MIB) || !canWarm(item)) {
+      pipe(in, out);
+      return;
+    }
+    Frames copy = new Frames(item, false);
+    copy.diskTried = true;
+    try {
+      copy.reserve(length);
+      byte[] bytes = new byte[16384];
+      for (int n; (n = in.read(bytes)) != -1; ) {
+        out.write(bytes, 0, n);
+        copy.append(bytes, n);
+      }
+      synchronized (sessionLock) {
+        if (!closed && copy.size == length && canWarm(item) && !window.containsKey(item)) {
+          copy.requestedBefore = true;
+          window.put(item, copy);
+          copy = null;
+        }
+      }
+    } catch (NoRoom ignored) {
+      // The current block was already forwarded. Resume at the next byte.
+      pipe(in, out);
+    } finally {
+      if (copy != null) copy.clear();
     }
   }
 
@@ -1535,7 +1680,7 @@ public final class Relay implements Runnable {
       if (frames == null) return false;
     } catch (Exception e) {
       if (!closed) log("HLS input failed seq=" + item.number + " " + brief(e));
-      if (item.track == null) return false;
+      if (item.track == null && ms() >= item.failedUntil) return false;
       if (e instanceof NoRoom && !closed) {
         // A cache limit is not a playback limit. Send a full response when a range
         // cannot be resolved without storing the complete decoded segment.
@@ -1584,8 +1729,8 @@ public final class Relay implements Runnable {
     boolean replied = false;
     byte[] input = new byte[16384], output = new byte[16448];
     try {
-      Cipher cipher = mediaCipher(item);
-      Response res = fetch.open(item.resolve(), null);
+      Cipher cipher = mediaCipher(item, 0);
+      Response res = fetch.openSegment(item, null);
       if (res.code() != 200) throw new IOException("upstream");
       InputStream src = res.body().byteStream();
       header(out, 200, "video/mp2t", -1, null);
@@ -1612,7 +1757,7 @@ public final class Relay implements Runnable {
     }
   }
 
-  private byte[] sessionMaterial(Track track) throws IOException {
+  private byte[] sessionMaterial(Track track, long deadline) throws IOException {
     byte[] value;
     synchronized (this.materialLock) {
       synchronized (this.sessionLock) {
@@ -1625,6 +1770,7 @@ public final class Relay implements Runnable {
         if (track == this.current && this.material != null) return this.material.clone();
       }
       Fetch fetch = new Fetch();
+      fetch.deadline = deadline;
       byte[] bytes = new byte[16];
       try {
         Response response = fetch.open(track.endpoint, null, true);

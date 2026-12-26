@@ -1,4 +1,4 @@
-# TVBox 海尔版 V4.55
+# TVBox 海尔版 V4.56
 
 [直接下载最新版 APK](https://github.com/dddsssaaa/TVBoxOS/releases/latest/download/TVBox-Haier-signed.apk) · [历史版本](https://github.com/dddsssaaa/TVBoxOS/releases)
 
