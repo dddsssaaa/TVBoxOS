@@ -86,4 +86,14 @@ public class RecoveryTest {
     clock.sample(1500, 17800, 20000);
     assertFalse(clock.earlyEnd());
   }
+
+  @Test
+  public void timelineChangeDoesNotRearmAnExistingRetry() {
+    playing(4073400);
+    assertTrue(clock.interrupt());
+    clock.translate(4035400);
+    assertEquals(4038400, clock.position);
+    playing(4038000);
+    assertFalse(clock.interrupt());
+  }
 }

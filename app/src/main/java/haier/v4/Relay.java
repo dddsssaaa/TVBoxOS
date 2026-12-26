@@ -22,6 +22,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -56,13 +57,33 @@ import okhttp3.Response;
  */
 public final class Relay implements Runnable {
   private static final int AUX = 3;
-  private static final int CAP = 4194304;
+  private static final int CAP = BufferBudget.MAX;
   private static final int FILE = 4;
   private static final int HLS_KEY = 5;
   private static final int PLAYLIST = 1;
   private static final int SEG = 2;
   private static final String TAG = "HaierV4";
-  private volatile Ahead ahead;
+  private final BufferBudget memory;
+  private boolean filterAds, savedFiltered;
+  private volatile long mappedResume;
+  private volatile boolean filtered;
+
+  static long mappedResume(MediaPlayer mp, long fallback) {
+    Relay r = active(mp);
+    return r == null ? fallback : r.mappedResume;
+  }
+
+  static boolean filtered(MediaPlayer mp) {
+    Relay r = active(mp);
+    return r != null && r.filtered;
+  }
+
+  // All in-flight reservations and retained buffers share one limit per session.
+  private final Set<Item> wanted = new HashSet<>();
+  private volatile int budget;
+  private Item startup;
+  private volatile Item focus;
+  private volatile long sampledAt = -1000;
   private final Context app;
   private volatile boolean closed;
   private Track current;
@@ -74,7 +95,7 @@ public final class Relay implements Runnable {
   private final HttpUrl root;
   private volatile ServerSocket server;
   private volatile String source;
-  private int working;
+  private volatile int working;
   private long resumeMs;
   private volatile long offsetMs, durationMs;
   private volatile long requested = -1, served = -1;
@@ -130,106 +151,7 @@ public final class Relay implements Runnable {
   private final LinkedHashMap<Item, Frames> window = new LinkedHashMap<>(4, 0.75f, true);
   private final Semaphore slots = new Semaphore(2, true);
   private final ThreadPoolExecutor preload =
-      new ThreadPoolExecutor(1, 1, 10, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(2));
-
-  private class Ahead implements Runnable {
-    volatile boolean abandoned;
-    final ArrayList<byte[]> chunks = new ArrayList<>();
-    final Item entry;
-    final Fetch fetch;
-    boolean finished;
-    InputStream rest;
-    long size;
-    volatile boolean taken;
-    int total;
-
-    Ahead(Item item) {
-      this.fetch = new Fetch();
-      this.entry = item;
-    }
-
-    synchronized void abandon() {
-      this.abandoned = true;
-      if (this.finished && this.rest != null) {
-        this.fetch.close();
-      } else if (this.fetch.call != null) {
-        this.fetch.call.cancel();
-      }
-    }
-
-    void deliver(OutputStream out, String range) throws IOException {
-      try {
-        boolean partial = range != null && size > 0;
-        Relay.header(
-            out,
-            partial ? 206 : 200,
-            "video/mp2t",
-            size,
-            partial ? "bytes 0-" + (size - 1) + "/" + size : null);
-        int remaining = total;
-        for (byte[] chunk : chunks) {
-          int used = Math.min(remaining, chunk.length);
-          out.write(chunk, 0, used);
-          remaining -= used;
-        }
-        if (rest != null) Relay.pipe(rest, out);
-      } finally {
-        if (rest != null) fetch.close();
-      }
-    }
-
-    synchronized boolean obtain() throws InterruptedException {
-      taken = true;
-      if (!finished) wait(8500L);
-      if (!finished) abandon();
-      return finished && total > 0 && !abandoned;
-    }
-
-    @Override
-    public void run() {
-      boolean complete = false;
-      try {
-        if (closed || abandoned) return;
-        Response response = fetch.open(entry.resolve(), null);
-        if (response.code() != 200) return;
-        size = response.body().contentLength();
-        InputStream input = response.body().byteStream();
-        while (total < 1572864 && !closed && !abandoned) {
-          byte[] chunk = new byte[16384];
-          int used = 0;
-          while (used < chunk.length) {
-            int n = input.read(chunk, used, chunk.length - used);
-            if (n < 0) break;
-            used += n;
-          }
-          if (used > 0) {
-            chunks.add(chunk);
-            total += used;
-          }
-          if (used < chunk.length || total == size) {
-            size = total;
-            break;
-          }
-          if (taken) break;
-        }
-        if (closed || abandoned || total == 0) return;
-        if (size != total) rest = input;
-        complete = true;
-      } catch (Exception ignored) {
-        // A failed prefetch leaves the normal request path available.
-      } finally {
-        synchronized (this) {
-          if (!complete || abandoned || closed) {
-            rest = null;
-            total = 0;
-          }
-          if (rest == null) fetch.close();
-          finished = true;
-          notifyAll();
-        }
-      }
-    }
-  }
+      new ThreadPoolExecutor(2, 2, 10, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(3));
 
   private class Fetch {
     volatile Call call;
@@ -306,24 +228,66 @@ public final class Relay implements Runnable {
     }
   }
 
-  private static final class Frames {
+  private final class Frames {
+    final Item item;
+    final boolean required;
+    int reserved;
     final ArrayList<byte[]> pieces;
     int refs;
     boolean retired;
     int size;
 
-    private Frames() {
+    private Frames(Item item, boolean required) {
+      this.item = item;
+      this.required = required;
       this.pieces = new ArrayList<>();
+    }
+
+    // Charge rounded allocations before reading the response. Unknown-length bodies
+    // grow one block at a time. Never let a speculative load evict the current frame.
+    void reserve(long bytes) throws IOException {
+      if (bytes <= reserved) return;
+      if (bytes > CAP) throw new IOException("segment size");
+      int rounded = ((int) bytes + 16383) & ~16383;
+      int extra = rounded - reserved;
+      synchronized (sessionLock) {
+        if (closed) throw new IOException("closed");
+        if (!required && (!wanted.contains(item) || working + extra > budget)) throw new NoRoom();
+        if (required && working + extra > CAP) {
+          // A large foreground request takes priority over speculative I/O.
+          wanted.clear();
+          trim(CAP - extra, true);
+          long until = ms() + 1200;
+          while (!closed && working + extra > CAP) {
+            long remaining = until - ms();
+            if (remaining <= 0) break;
+            try {
+              sessionLock.wait(remaining);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new IOException("stopped");
+            }
+          }
+          if (closed) throw new IOException("closed");
+        }
+        if (working + extra > CAP || BufferBudget.heapRoom() < extra + 3L * BufferBudget.MIB)
+          throw new NoRoom();
+        working += extra;
+        reserved = rounded;
+      }
     }
 
     void append(byte[] bytes, int count) throws IOException {
       if (this.size + count > Relay.CAP) {
         throw new IOException("segment size");
       }
+      reserve(this.size + count);
       int copied = 0;
       while (copied < count) {
         int offset = this.size % 16384;
         if (offset == 0) {
+          if (!required && !canWarm(item)) throw new NoRoom();
+          if (BufferBudget.heapRoom() < 3L * BufferBudget.MIB) throw new NoRoom();
           this.pieces.add(new byte[16384]);
         }
         int n = Math.min(count - copied, 16384 - offset);
@@ -339,6 +303,11 @@ public final class Relay implements Runnable {
         Relay.wipe(it.next());
       }
       this.pieces.clear();
+      synchronized (sessionLock) {
+        working -= reserved;
+        reserved = 0;
+        sessionLock.notifyAll();
+      }
     }
 
     boolean isTS() {
@@ -365,7 +334,7 @@ public final class Relay implements Runnable {
   }
 
   private static class Item {
-    File cached;
+    volatile File cached;
     long cachedAt;
     volatile boolean encrypted;
     boolean front;
@@ -374,7 +343,9 @@ public final class Relay implements Runnable {
     long number;
     String relative;
     boolean scheduled;
-    boolean skip;
+    boolean vodSegment;
+    int duration;
+    volatile boolean skip;
     Track track;
     final HttpUrl url;
     byte[] vod;
@@ -425,6 +396,8 @@ public final class Relay implements Runnable {
 
   private Relay(HttpUrl httpUrl, Map<String, String> map, Context context) {
     this.app = context;
+    memory = new BufferBudget(context);
+    preload.allowCoreThreadTimeOut(true);
     this.root = httpUrl;
     if (map != null) {
       for (Map.Entry<?, ?> entry : map.entrySet()) {
@@ -443,7 +416,16 @@ public final class Relay implements Runnable {
     this.workers.allowCoreThreadTimeOut(true);
   }
 
-  // Avoid holding the session lock across a network fetch or semaphore wait.
+  private static final class NoRoom extends IOException {}
+
+  private boolean canWarm(Item item) {
+    synchronized (sessionLock) {
+      return !closed && wanted.contains(item) && (working <= budget || item == focus);
+    }
+  }
+
+  // Lock order: item, then sessionLock. Never wait for network I/O while
+  // holding sessionLock. A requested segment can reuse an in-progress warmup.
   private Frames acquire(Item item, boolean retain) throws Exception {
     synchronized (item) {
       synchronized (sessionLock) {
@@ -453,29 +435,130 @@ public final class Relay implements Runnable {
           if (retain) cached.refs++;
           return cached;
         }
+        if (!retain && (!wanted.contains(item) || working >= budget)) return null;
+        if (retain && item.track == null) return null; // stream a plain miss
       }
       slots.acquire();
       try {
         if (closed) throw new IOException("closed");
-        Frames loaded = loadFrames(item);
+        if (!retain && !canWarm(item)) return null;
+        Frames loaded = loadFrames(item, retain);
         synchronized (sessionLock) {
-          if (closed) {
+          if (closed || (!retain && !wanted.contains(item))) {
             loaded.clear();
-            throw new IOException("closed");
+            if (closed) throw new IOException("closed");
+            return null;
           }
-          while (!window.isEmpty() && (working + loaded.size > CAP || window.size() >= 3)) {
-            Iterator<Frames> it = window.values().iterator();
-            retire(it.next());
-            it.remove();
-          }
-          working += loaded.size;
-          window.put(item, loaded);
           if (retain) loaded.refs++;
+          if (wanted.contains(item) && working <= budget) window.put(item, loaded);
+          else retire(loaded);
+          return loaded;
         }
-        return loaded;
       } finally {
         slots.release();
       }
+    }
+  }
+
+  // Called with sessionLock. Prefer to release segments behind the playhead.
+  private void trim(int limit, boolean force) {
+    Iterator<Map.Entry<Item, Frames>> it = window.entrySet().iterator();
+    while (it.hasNext()) {
+      Map.Entry<Item, Frames> e = it.next();
+      if (!wanted.contains(e.getKey()) || (working > limit && (force || e.getKey() != focus))) {
+        it.remove();
+        retire(e.getValue());
+      }
+    }
+  }
+
+  // Re-evaluate pressure during playback, including after a seek. Only finite
+  // playlists have a stable next-segment chain.
+  private void plan(Item first, boolean opening) {
+    if (closed || !first.vodSegment) return;
+    long now = ms();
+    int sample = now - sampledAt >= 900 ? memory.sample() : -1;
+    synchronized (sessionLock) {
+      if (closed) return;
+      if (sample >= 0) {
+        sampledAt = now;
+        if (sample != budget || opening)
+          log("buffer KiB=" + sample / 1024 + " ahead=" + BufferBudget.ahead(sample));
+        budget = sample;
+      }
+      focus = first;
+      wanted.clear();
+      int ahead = BufferBudget.ahead(budget);
+      Item next = first;
+      for (int i = 0; next != null && i <= ahead && budget > 0; i++, next = next.next) {
+        wanted.add(next);
+      }
+      trim(budget, false);
+      if (opening) startup = budget > 0 ? first : null;
+      // On a cold seek reserve the first download slot for the current segment.
+      if (!opening && first.track != null) return;
+      next = first;
+      for (int i = 0; next != null && i <= ahead && budget > 0; i++, next = next.next)
+        if (opening || i > 0) schedule(next);
+    }
+  }
+
+  // Wait only on the relay worker, never on the UI thread. Stop waiting
+  // immediately on cancellation, pressure or failed prefetch.
+  private void awaitStartup() throws InterruptedException {
+    synchronized (sessionLock) {
+      Item first = startup;
+      if (first == null) return;
+      long until = ms() + 2500;
+      int millis = 0;
+      while (!closed && budget > 0 && first == startup) {
+        millis = 0;
+        Item t = first;
+        while (t != null && wanted.contains(t) && (window.containsKey(t) || t.cached != null)) {
+          millis += t.duration;
+          t = t.next;
+        }
+        long remaining = until - ms();
+        if (millis >= 6000 || t == null || !t.scheduled || remaining <= 0) break;
+        sessionLock.wait(remaining);
+      }
+      if (first == startup) {
+        startup = null;
+        log("startup readyMs=" + millis + " reservedKiB=" + working / 1024);
+        sessionLock.notifyAll();
+      }
+    }
+  }
+
+  private void schedule(final Item item) {
+    if (item.scheduled
+        || item.cached != null
+        || item.skip
+        || window.containsKey(item)
+        || (working >= budget && !(item.front && item.track == null))) return;
+    item.scheduled = true;
+    try {
+      preload.execute(
+          new Runnable() {
+            public void run() {
+              try {
+                if (!canWarm(item)) return;
+                if (item.front && item.track == null) prime(item);
+                else acquire(item, false);
+              } catch (NoRoom ignored) {
+                // Normal on a large segment or memory pressure. Demand loading wins.
+              } catch (Exception e) {
+                if (!closed) log("preload " + brief(e));
+              } finally {
+                synchronized (sessionLock) {
+                  item.scheduled = false;
+                  sessionLock.notifyAll();
+                }
+              }
+            }
+          });
+    } catch (RejectedExecutionException e) {
+      item.scheduled = false;
     }
   }
 
@@ -487,6 +570,18 @@ public final class Relay implements Runnable {
 
   public static void attach(
       MediaPlayer mediaPlayer, Context context, Uri uri, Map<String, String> map, long resume)
+      throws IOException {
+    attach(mediaPlayer, context, uri, map, resume, true, true);
+  }
+
+  public static void attach(
+      MediaPlayer mediaPlayer,
+      Context context,
+      Uri uri,
+      Map<String, String> map,
+      long resume,
+      boolean filterAds,
+      boolean savedFiltered)
       throws IOException {
     detach(mediaPlayer);
     String address = uri.toString();
@@ -511,6 +606,9 @@ public final class Relay implements Runnable {
     }
     Relay relay = new Relay(httpUrl, map, context);
     relay.resumeMs = resume;
+    relay.filterAds = filterAds;
+    relay.savedFiltered = savedFiltered;
+    relay.mappedResume = resume;
     synchronized (live) {
       live.put(mediaPlayer, relay);
     }
@@ -546,6 +644,9 @@ public final class Relay implements Runnable {
         retire(it.next());
       }
       this.window.clear();
+      wanted.clear();
+      startup = focus = null;
+      sessionLock.notifyAll();
     }
   }
 
@@ -571,7 +672,6 @@ public final class Relay implements Runnable {
   // We only serve loopback routes created from the upstream media playlist.
   // The client cannot supply an arbitrary upstream destination.
   private void handle(Socket socket) throws Exception {
-    Ahead pending;
     socket.setSoTimeout(6000);
     BufferedInputStream request = new BufferedInputStream(socket.getInputStream(), 2048);
     OutputStream out = socket.getOutputStream();
@@ -604,9 +704,9 @@ public final class Relay implements Runnable {
         boolean startOfSegment =
             item.kind == SEG && !head && (range == null || range.equals("bytes=0-"));
         String name = route.substring(this.path.length());
-        if (item.track != null) {
-          serveTrack(item, head, range, out);
-          return;
+        if (startOfSegment) plan(item, false);
+        if (item.track != null || (item.vodSegment && !item.front)) {
+          if (servePrepared(item, head, range, out)) return;
         }
         if (item.kind == HLS_KEY) {
           keyReply(item, out, head, range);
@@ -622,6 +722,7 @@ public final class Relay implements Runnable {
             return;
           }
           try {
+            if (!head) awaitStartup();
             localReply(data, out, head, range, "application/vnd.apple.mpegurl");
             out.flush();
           } catch (IOException e) {
@@ -637,9 +738,6 @@ public final class Relay implements Runnable {
             log("front retry " + brief(e3));
           }
           if (front != null) {
-            if (!head && item.next != null && !item.next.front) {
-              prefetch(item.next);
-            }
             try {
               serveFront(front, out, range, head, name);
               return;
@@ -650,16 +748,6 @@ public final class Relay implements Runnable {
               log("player closed " + name + " retained");
               return;
             }
-          }
-        }
-        if (startOfSegment && (pending = take(item)) != null && pending.obtain()) {
-          log("cache hit " + name + " buffered=" + pending.total + " size=" + pending.size);
-          try {
-            pending.deliver(out, range);
-            out.flush();
-            return;
-          } finally {
-            prefetch(item.next);
           }
         }
         Fetch fetch = new Fetch();
@@ -689,7 +777,6 @@ public final class Relay implements Runnable {
             pipe(upstream.body().byteStream(), out);
           }
           out.flush();
-          if (startOfSegment) prefetch(item.next);
           return;
         } catch (Exception e5) {
           if (!this.closed) {
@@ -817,14 +904,14 @@ public final class Relay implements Runnable {
     return item;
   }
 
-  private Frames loadFrames(Item item) throws Exception {
+  private Frames loadFrames(Item item, boolean retain) throws Exception {
     int n;
     long start = ms();
-    Cipher cipher = mediaCipher(item);
+    Cipher cipher = item.track == null ? null : mediaCipher(item);
     Fetch fetch = new Fetch();
-    Frames frames = new Frames();
+    Frames frames = new Frames(item, retain);
     byte[] inputBytes = new byte[16384];
-    byte[] outputBytes = new byte[16448];
+    byte[] outputBytes = cipher == null ? null : new byte[16448];
     try {
       Response response = fetch.open(item.resolve(), null);
       if (response.code() != 200) {
@@ -832,25 +919,27 @@ public final class Relay implements Runnable {
         throw new IOException();
       }
       long expected = response.body().contentLength();
-      if (expected > 4194320) {
+      if (expected > (cipher == null ? CAP : CAP + 16)) {
         log("HLS segment exceeds 4 MiB");
         throw new IOException();
       }
       InputStream input = response.body().byteStream();
+      if (expected > 0) frames.reserve(Math.min(expected, CAP));
       int total = 0;
       while (!this.closed && (n = input.read(inputBytes)) != -1) {
         int next = total + n;
         if (next > 4194320) {
           throw new IOException();
         }
-        frames.append(outputBytes, cipher.update(inputBytes, 0, n, outputBytes, 0));
+        if (cipher == null) frames.append(inputBytes, n);
+        else frames.append(outputBytes, cipher.update(inputBytes, 0, n, outputBytes, 0));
         total = next;
       }
       if (this.closed || total == 0 || (expected >= 0 && expected != total)) {
         throw new EOFException();
       }
-      frames.append(outputBytes, cipher.doFinal(outputBytes, 0));
-      if (!frames.isTS()) {
+      if (cipher != null) frames.append(outputBytes, cipher.doFinal(outputBytes, 0));
+      if (cipher != null && !frames.isTS()) {
         log("HLS expected MPEG-TS");
         throw new IOException();
       }
@@ -1031,14 +1120,29 @@ public final class Relay implements Runnable {
     boolean nextVariant = false, encrypted = false;
     // Trim only simple, finite TS playlists. Keep original upstream sequence numbers
     // on Item; only the local player's rewritten view starts at zero.
+    AdBreaks plan =
+        (filterAds || (resumeMs > 0 && savedFiltered))
+                && (playerHls || !text.contains("#EXT-X-KEY:"))
+            ? AdBreaks.scan(text)
+            : null;
+    BitSet ads = filterAds && plan != null ? plan.skipped : null;
+    long startMs =
+        plan != null && savedFiltered != filterAds ? plan.translate(resumeMs, filterAds) : resumeMs;
+    if (compact && !text.contains("#EXT-X-STREAM-INF")) {
+      mappedResume = startMs;
+      filtered = filterAds;
+    }
     boolean windowed =
-        resumeMs >= 10000
+        startMs >= 10000
             && compact
             && !text.contains("#EXT-X-STREAM-INF")
             && !text.contains("#EXT-X-MAP")
             && !text.contains("#EXT-X-START")
             && !text.contains("#EXT-X-DISCONTINUITY-SEQUENCE")
             && (playerHls || !text.contains("#EXT-X-KEY"));
+    int upstreamIndex = 0, segmentMs = 0;
+    boolean skipSegment = false, boundary = false;
+    if (ads != null) log("ad filter segments=" + ads.cardinality());
     double elapsed = 0;
     int firstInf = -1, cut = -1, infCount = 0, startIndex = 0;
     long offset = 0;
@@ -1047,9 +1151,23 @@ public final class Relay implements Runnable {
       line = line.trim();
       if (line.isEmpty()) continue;
       if (line.startsWith("#")) {
+        if (ads != null) {
+          if (line.startsWith("#EXT-X-CUE-")) continue;
+          if (line.equals("#EXT-X-DISCONTINUITY")) {
+            if (boundary || segments == 0) continue;
+            boundary = true;
+            continue;
+          }
+          if (line.startsWith("#EXTINF:")) {
+            skipSegment = ads.get(upstreamIndex++);
+            if (skipSegment) continue;
+          }
+        }
         if (line.startsWith("#EXTINF:")) {
+          if (boundary) out.append("#EXT-X-DISCONTINUITY\n");
+          segmentMs = 0;
           if (firstInf < 0) firstInf = out.length();
-          if (windowed && elapsed * 1000 <= resumeMs) {
+          if (windowed && elapsed * 1000 <= startMs) {
             cut = out.length();
             startIndex = segments;
             offset = Math.round(elapsed * 1000);
@@ -1058,6 +1176,7 @@ public final class Relay implements Runnable {
           try {
             double secs = Double.parseDouble(line.substring(8, comma < 0 ? line.length() : comma));
             if (secs > 0 && secs < 86400) {
+              segmentMs = (int) Math.round(secs * 1000);
               elapsed += secs;
               infCount++;
             }
@@ -1110,13 +1229,21 @@ public final class Relay implements Runnable {
       } else if (compact
           && !nextVariant
           && (playerHls || (!line.contains(".m3u8") && !line.contains(".M3U8")))) {
+        // Omit only from the local list. Upstream numbering must survive filtering.
+        if (skipSegment) {
+          sequence++;
+          skipSegment = false;
+          continue;
+        }
+        boundary = false;
         Item segment = lazySegment(base, line, out, !windowed && segments < 2);
+        segment.vodSegment = true;
+        segment.duration = segmentMs;
         segment.encrypted = encrypted || track != null;
         segment.track = track;
         segment.number = sequence++;
         if (previous != null) previous.next = segment;
         if (segments == 0) first = segment;
-        if (segments == 1 && !windowed) stage(first);
         segments++;
         previous = segment;
       } else {
@@ -1143,8 +1270,8 @@ public final class Relay implements Runnable {
       durationMs = Math.round(elapsed * 1000);
       if (cut > firstInf
           && firstInf >= 0
-          && resumeMs < durationMs - 1000
-          && resumeMs - offset <= 10000) {
+          && startMs < durationMs - 1000
+          && startMs - offset <= 10000) {
         out.delete(firstInf, cut);
         int seq = out.indexOf("#EXT-X-MEDIA-SEQUENCE:");
         if (seq >= 0 && seq < firstInf)
@@ -1158,10 +1285,8 @@ public final class Relay implements Runnable {
       if (windowed) {
         first.front = true;
         if (first.next != null) first.next.front = true;
-        stage(first);
       }
-      if (segments == 1 && !windowed) stage(first);
-      else if (first.next != null) stage(first.next);
+      plan(first, true);
     }
     log(
         "playlist variants="
@@ -1194,20 +1319,6 @@ public final class Relay implements Runnable {
       }
     }
     return out.toString().getBytes("UTF-8");
-  }
-
-  private synchronized void prefetch(Item item) {
-    if (!this.closed && item != null && !item.front && this.ahead == null) {
-      if (item.track != null) {
-        warmTrack(item);
-      } else {
-        Ahead ahead = new Ahead(item);
-        this.ahead = ahead;
-        Thread thread = new Thread(ahead, "V4-prefetch");
-        thread.setPriority(4);
-        thread.start();
-      }
-    }
   }
 
   // Only the first two small segments of each session can occupy disk cache.
@@ -1300,7 +1411,6 @@ public final class Relay implements Runnable {
   }
 
   private void retire(Frames frames) {
-    this.working -= frames.size;
     frames.retired = true;
     if (frames.refs == 0) {
       frames.clear();
@@ -1341,19 +1451,28 @@ public final class Relay implements Runnable {
     }
   }
 
-  private void serveTrack(Item item, boolean head, String range, OutputStream out)
+  private boolean servePrepared(Item item, boolean head, String range, OutputStream out)
       throws IOException {
     Frames frames;
     if (!head) requested = item.number;
     try {
       frames = acquire(item, true);
+      if (frames == null) return false;
     } catch (Exception e) {
       if (!closed) log("HLS input failed seq=" + item.number + " " + brief(e));
+      if (item.track == null) return false;
       fail(out, 502);
-      return;
+      return true;
     }
     try {
-      if (!head) warmTrack(item.next);
+      if (!head && item.track != null && (range == null || range.equals("bytes=0-"))) {
+        synchronized (sessionLock) {
+          if (item == focus) {
+            for (Item next = item.next; next != null && wanted.contains(next); next = next.next)
+              schedule(next);
+          }
+        }
+      }
       frames.play(out, head, range);
       if (!head && (range == null || range.equals("bytes=0-"))) {
         lastResponseNs = System.nanoTime();
@@ -1367,6 +1486,7 @@ public final class Relay implements Runnable {
         if (--frames.refs == 0 && frames.retired) frames.clear();
       }
     }
+    return true;
   }
 
   private byte[] sessionMaterial(Track track) throws IOException {
@@ -1419,8 +1539,6 @@ public final class Relay implements Runnable {
     this.closed = true;
     this.ready.countDown();
     this.preload.shutdownNow();
-    Ahead pending = this.ahead;
-    if (pending != null) pending.abandon();
     closeWindow();
     synchronized (this.temps) {
       Iterator<File> it = this.temps.iterator();
@@ -1456,44 +1574,9 @@ public final class Relay implements Runnable {
     }
   }
 
-  private void stage(final Item item) {
-    if (this.closed || !item.front) {
-      return;
-    }
-    if (item.track != null) {
-      warmTrack(item);
-    } else {
-      try {
-        this.workers.execute(
-            new Runnable() {
-              @Override
-              public void run() {
-                try {
-                  Relay.this.prime(item);
-                } catch (Exception e) {
-                  if (Relay.this.closed) {
-                    return;
-                  }
-                  Relay.log("warm segment " + Relay.brief(e));
-                }
-              }
-            });
-      } catch (RejectedExecutionException e) {
-      }
-    }
-  }
-
   public static void stop(MediaPlayer mediaPlayer) {
     detach(mediaPlayer);
     mediaPlayer.stop();
-  }
-
-  private synchronized Ahead take(Item item) {
-    Ahead pending = ahead;
-    ahead = null;
-    if (pending == null || pending.entry == item) return pending;
-    pending.abandon();
-    return null;
   }
 
   private static Track track(HttpUrl base, String line) throws IOException {
@@ -1530,33 +1613,6 @@ public final class Relay implements Runnable {
       }
     }
     return new Track(resolved, ivBytes);
-  }
-
-  private void warmTrack(final Item item) {
-    if (item == null || item.track == null || closed) return;
-    synchronized (sessionLock) {
-      if (item.scheduled || window.containsKey(item)) return;
-      item.scheduled = true;
-      try {
-        preload.execute(
-            new Runnable() {
-              @Override
-              public void run() {
-                try {
-                  acquire(item, false);
-                } catch (Exception e) {
-                  if (!closed) log("HLS preload " + brief(e));
-                } finally {
-                  synchronized (sessionLock) {
-                    item.scheduled = false;
-                  }
-                }
-              }
-            });
-      } catch (RejectedExecutionException ignored) {
-        item.scheduled = false;
-      }
-    }
   }
 
   private static void wipe(byte[] bArr) {

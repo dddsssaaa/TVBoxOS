@@ -26,8 +26,8 @@ android {
     productFlavors {
         legacy {
             applicationId 'com.github.tvbox.haierdiag'
-            versionCode 2
-            versionName 'V4.52'
+            versionCode 3
+            versionName 'V4.53'
             buildConfigField 'boolean', 'HAIER', 'true'
             dimension "mode"
             minSdkVersion 14

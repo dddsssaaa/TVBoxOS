@@ -32,7 +32,18 @@ public class MyVideoView extends VideoView {
     protected void setOptions() {
         super.setOptions();
         if (mMediaPlayer instanceof haier.v4.HaierPlayer)
-            ((haier.v4.HaierPlayer) mMediaPlayer).resumeAt(mCurrentPosition);
+            ((haier.v4.HaierPlayer) mMediaPlayer).resumeAt(mCurrentPosition, haier.routes.Router.filtered(this));
+    }
+
+    @Override
+    public void onPrepared() {
+        if (mMediaPlayer instanceof haier.v4.HaierPlayer) {
+            haier.v4.HaierPlayer player = (haier.v4.HaierPlayer) mMediaPlayer;
+            long mapped = player.mappedResume();
+            if (mCurrentPosition > 0) mCurrentPosition = mapped;
+            haier.routes.Router.timeline(this, player.filtered(), mapped);
+        }
+        super.onPrepared();
     }
 
     @Override

@@ -42,6 +42,7 @@ public final class Router {
   private String site, progress, subtitle;
   private final Recovery clock = new Recovery();
   private final String resumeKey;
+  private boolean filtered;
   private Runnable tick;
 
   private static void log(String s) {
@@ -192,8 +193,11 @@ public final class Router {
         }
         r = new Router(o, cur, site);
         live = r;
-        if (reset) r.prefs.edit().remove(r.resumeKey).apply();
-        else r.clock.restore(r.prefs.getLong(r.resumeKey, 0));
+        if (reset) r.clearCheckpoint();
+        else {
+          r.clock.restore(r.prefs.getLong(r.resumeKey, 0));
+          r.filtered = r.prefs.getBoolean(r.resumeKey + ".filtered", false);
+        }
       }
       r.again = false;
       r.vm = vm;
@@ -329,8 +333,28 @@ public final class Router {
 
   private void checkpoint() {
     if (clock.position <= 0) return;
-    prefs.edit().putLong(resumeKey, clock.position).apply();
+    prefs
+        .edit()
+        .putLong(resumeKey, clock.position)
+        .putBoolean(resumeKey + ".filtered", filtered)
+        .apply();
     clock.savedAt = SystemClock.elapsedRealtime();
+  }
+
+  private void clearCheckpoint() {
+    prefs.edit().remove(resumeKey).remove(resumeKey + ".filtered").apply();
+  }
+
+  public static boolean filtered(MyVideoView view) {
+    Router r = live;
+    return r != null && r.owner.routePlayer() == view && r.valid() && r.filtered;
+  }
+
+  public static void timeline(MyVideoView view, boolean filtered, long mapped) {
+    Router r = live;
+    if (r == null || r.owner.routePlayer() != view || !r.valid()) return;
+    if (r.filtered != filtered && r.clock.target > 0) r.clock.translate(mapped);
+    r.filtered = filtered;
   }
 
   public static long resume(Host o, String key, long cached) {
@@ -345,7 +369,7 @@ public final class Router {
     Router r = live;
     if (r == null || r.owner != o || !r.valid()) return;
     r.playing = false;
-    r.prefs.edit().remove(r.resumeKey).apply();
+    r.clearCheckpoint();
     stop();
   }
 

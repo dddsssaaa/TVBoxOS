@@ -4,6 +4,13 @@ import java.io.IOException;
 import okhttp3.*;
 
 public final class Router {
+  public static final java.util.concurrent.CountDownLatch parallel =
+      new java.util.concurrent.CountDownLatch(2);
+  public static final java.util.concurrent.atomic.AtomicInteger pressureLoads =
+      new java.util.concurrent.atomic.AtomicInteger();
+  public static final java.util.concurrent.atomic.AtomicInteger adLoads =
+      new java.util.concurrent.atomic.AtomicInteger();
+  public static volatile boolean concurrent;
   private static final byte[] key = new byte[16];
 
   static {
@@ -44,6 +51,51 @@ public final class Router {
                   .protocol(Protocol.HTTP_1_1)
                   .code(200)
                   .message("OK");
+          if (path.equals("/budget.m3u8")
+              || path.equals("/parallel.m3u8")
+              || path.equals("/pressure.m3u8")) {
+            StringBuilder list = new StringBuilder("#EXTM3U\n#EXT-X-TARGETDURATION:2\n");
+            for (int i = 0; i < 10; i++)
+              list.append("#EXTINF:2,\n")
+                  .append(path.substring(1, path.indexOf('.')))
+                  .append(i)
+                  .append(".ts\n");
+            return response
+                .body(ResponseBody.create(null, list.append("#EXT-X-ENDLIST\n").toString()))
+                .build();
+          }
+          if (path.startsWith("/budget") && path.endsWith(".ts"))
+            return response.body(ResponseBody.create(null, new byte[1440 * 1024])).build();
+          if (path.startsWith("/pressure")) pressureLoads.incrementAndGet();
+          if (path.equals("/parallel0.ts") || path.equals("/parallel1.ts")) {
+            parallel.countDown();
+            try {
+              concurrent = parallel.await(1800, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+              throw new IOException(e);
+            }
+          }
+          if (path.startsWith("/ads/")) adLoads.incrementAndGet();
+          if (path.equals("/cue.m3u8")) {
+            String list =
+                "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:40\n"
+                    + "#EXT-X-KEY:METHOD=AES-128,URI=\"asset.key\"\n"
+                    + "#EXT-X-CUE-OUT:2\n#EXTINF:1,\nads/a.ts\n#EXTINF:1,\nads/b.ts\n#EXT-X-CUE-IN\n"
+                    + "#EXTINF:10,\nfixture.ts\n#EXT-X-ENDLIST\n";
+            return response.body(ResponseBody.create(null, list)).build();
+          }
+          if (path.equals("/cuts.m3u8")) {
+            StringBuilder list = new StringBuilder("#EXTM3U\n#EXT-X-TARGETDURATION:5\n");
+            for (int i = 0; i < 60; i++) {
+              if (i == 32 || i == 55)
+                list.append(
+                    "#EXT-X-DISCONTINUITY\n#EXTINF:5,\nads/x.ts\n#EXTINF:3.7,\nads/y.ts\n#EXT-X-DISCONTINUITY\n");
+              list.append("#EXTINF:4,\nfilm/").append(i).append(".ts\n");
+            }
+            return response
+                .body(ResponseBody.create(null, list.append("#EXT-X-ENDLIST\n").toString()))
+                .build();
+          }
           if (path.equals("/protected.m3u8"))
             return response
                 .body(

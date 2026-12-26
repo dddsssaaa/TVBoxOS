@@ -5,6 +5,8 @@ import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.view.SurfaceHolder;
+import com.github.tvbox.osc.util.HawkConfig;
+import com.orhanobut.hawk.Hawk;
 import haier.diag.Trace;
 import java.util.Map;
 import xyz.doikki.videoplayer.player.AndroidMediaPlayer;
@@ -22,8 +24,20 @@ public final class HaierPlayer extends AndroidMediaPlayer {
   private final Context app;
   private long resumeMs;
 
-  public void resumeAt(long pos) {
+  private boolean savedFiltered;
+
+  public void resumeAt(long pos, boolean filtered) {
+    savedFiltered = filtered;
     resumeMs = pos;
+  }
+
+  public long mappedResume() {
+    resumeMs = Relay.mappedResume(mMediaPlayer, resumeMs);
+    return resumeMs;
+  }
+
+  public boolean filtered() {
+    return Relay.filtered(mMediaPlayer);
   }
 
   public long offset() {
@@ -70,7 +84,14 @@ public final class HaierPlayer extends AndroidMediaPlayer {
   public void setDataSource(String path, Map<String, String> headers) {
     Trace.source();
     try {
-      Relay.attach(mMediaPlayer, app, Uri.parse(path), headers, resumeMs);
+      Relay.attach(
+          mMediaPlayer,
+          app,
+          Uri.parse(path),
+          headers,
+          resumeMs,
+          Hawk.get(HawkConfig.M3U8_PURIFY, true),
+          savedFiltered);
     } catch (Exception e) {
       Trace.failed();
       mPlayerEventListener.onError();

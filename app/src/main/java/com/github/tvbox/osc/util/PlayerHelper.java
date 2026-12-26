@@ -31,6 +31,14 @@ import xyz.doikki.videoplayer.render.RenderViewFactory;
 import xyz.doikki.videoplayer.render.TextureRenderViewFactory;
 
 public class PlayerHelper {
+    // The system adapter must receive the original URL, not the old proxy's rewritten manifest.
+    public static boolean usesHaierRelay(JSONObject cfg) {
+        if (!com.github.tvbox.osc.BuildConfig.HAIER) return false;
+        int type = Hawk.get(HawkConfig.PLAY_TYPE, 0);
+        if (cfg != null) type = cfg.optInt("pl", type);
+        return type < 10 && type != 1 && (type != 2 || Build.VERSION.SDK_INT < 16);
+    }
+
     public static void updateCfg(VideoView videoView, JSONObject playerCfg) {
         updateCfg(videoView,playerCfg,-1);
     }

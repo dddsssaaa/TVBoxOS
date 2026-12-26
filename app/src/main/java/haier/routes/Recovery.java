@@ -12,6 +12,13 @@ final class Recovery {
     retryAt = -1;
   }
 
+  void translate(long mapped) {
+    long delta = mapped - target;
+    position = Math.max(0, position + delta);
+    if (retryAt >= 0) retryAt = Math.max(0, retryAt + delta);
+    target = mapped;
+  }
+
   void start(long now) {
     lastMove = now;
     previous = -1;
