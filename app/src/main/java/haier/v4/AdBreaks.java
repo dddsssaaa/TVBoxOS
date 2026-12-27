@@ -162,7 +162,7 @@ final class AdBreaks {
       } else if (!previous.isEmpty()) {
         long original = pos;
         try {
-          int end = 0;
+          int end = 0, oldCount = 0, cursor = 0, shared = 0;
           for (String pair : previous.split(",")) {
             String[] fields = pair.split(":");
             if (fields.length != 2) return original;
@@ -170,9 +170,21 @@ final class AdBreaks {
             if (start < end || n <= 0 || n > MAX_BREAK_MS || start > Integer.MAX_VALUE - n)
               return original;
             end = start + n;
-            if (pos < start) break;
-            pos += n;
+            oldCount++;
+            if (enabled && plan != null) {
+              while (cursor < plan.cuts.size() && plan.cuts.get(cursor)[0] < start) cursor++;
+              if (cursor < plan.cuts.size()) {
+                int[] cut = plan.cuts.get(cursor);
+                if (cut[0] == start && cut[1] == n) shared++;
+              }
+            }
+            if (pos >= start) pos += n;
           }
+          // A single URL can move inserts between requests. If both sets contain
+          // unique breaks there is no common raw timeline. Keep movie time.
+          // A strict subset still allows newly detected or vetoed breaks to map.
+          if (enabled && plan != null && shared < Math.min(oldCount, plan.cuts.size()))
+            return original;
         } catch (NumberFormatException bad) {
           return original;
         }

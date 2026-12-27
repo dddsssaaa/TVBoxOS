@@ -53,6 +53,18 @@ public class InsertTest {
   }
 
   @Test
+  public void movedInsertsKeepMovieTimeWhileNewDetectionsStillMap() throws Exception {
+    AdBreaks a = AdBreaks.scan(movie(24, 30, 4));
+    String current = a.timeline();
+    String moved = "77480:17567," + current.substring(current.indexOf(',') + 1);
+    assertEquals(165560, AdBreaks.remap(165560, true, moved, true, a));
+    assertEquals(183127, AdBreaks.remap(165560, true, moved, false, a));
+    String fewer = current.substring(current.indexOf(',') + 1);
+    assertEquals(a.translate(450000, true), AdBreaks.remap(450000, true, fewer, true, a));
+    assertEquals(183127, AdBreaks.remap(165560, true, "77480:17567," + current, true, a));
+  }
+
+  @Test
   public void checkpointUpgradeReopenAndToggle() throws Exception {
     AdBreaks a = AdBreaks.scan(movie(24, 30, 4));
     long converted = AdBreaks.remap(930000, true, null, true, a);
