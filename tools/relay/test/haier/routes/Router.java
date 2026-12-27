@@ -19,6 +19,24 @@ public final class Router {
   }
 
   public static Jump jump;
+
+  public static final java.util.concurrent.CountDownLatch
+      fourth = new java.util.concurrent.CountDownLatch(1),
+      releaseFourth = new java.util.concurrent.CountDownLatch(1),
+      fifth = new java.util.concurrent.CountDownLatch(1);
+  public static final java.util.concurrent.atomic.AtomicIntegerArray hits =
+      new java.util.concurrent.atomic.AtomicIntegerArray(7);
+  public static volatile boolean lostFourth;
+
+  private static void waitFor(java.util.concurrent.CountDownLatch latch) throws IOException {
+    try {
+      if (!latch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        throw new IOException("fixture timed out");
+    } catch (InterruptedException e) {
+      throw new IOException(e);
+    }
+  }
+
   public static final java.util.concurrent.atomic.AtomicIntegerArray loads =
       new java.util.concurrent.atomic.AtomicIntegerArray(12);
   public static final java.util.concurrent.CountDownLatch parallel =
@@ -81,6 +99,22 @@ public final class Router {
                   .protocol(Protocol.HTTP_1_1)
                   .code(200)
                   .message("OK");
+          if (path.startsWith("/keep")) {
+            if (path.endsWith(".m3u8")) {
+              String text = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n";
+              for (int i = 0; i < 7; i++) text += "#EXTINF:5,\nkeep" + i + ".ts\n";
+              return response.body(ResponseBody.create(null, text + "#EXT-X-ENDLIST\n")).build();
+            }
+            int n = path.charAt(5) - '0';
+            hits.incrementAndGet(n);
+            if (n == 3) {
+              fourth.countDown();
+              waitFor(releaseFourth);
+              if (chain.call().isCanceled()) lostFourth = true;
+            }
+            if (n == 4) fifth.countDown();
+            return response.body(ResponseBody.create(null, fixture())).build();
+          }
           if (path.startsWith("/jump")) {
             Jump j = jump;
             boolean secure = path.startsWith("/jumpS");
@@ -121,6 +155,7 @@ public final class Router {
               j.target.countDown();
               if (j.requests.incrementAndGet() == 1)
                 throw new java.net.ConnectException("temporary");
+              waitFor(j.ahead);
               j.ready = true;
             }
             if (n == 6) {

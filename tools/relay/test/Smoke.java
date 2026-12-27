@@ -93,11 +93,20 @@ public class Smoke {
       check(j.cancelled.await(1, java.util.concurrent.TimeUnit.SECONDS));
       String[] rows = get(list, "GET", null, 200).split("\n");
       URL piece = new URL(list, rows[13]);
-      check(
-          get(piece, "GET", null, 200)
-              .equals(new String(Router.fixture(), StandardCharsets.US_ASCII)));
+      // A late GET for the old queue must not re-open the old download.
+      try (Socket late = new Socket(list.getHost(), list.getPort())) {
+        late.setSoTimeout(1800);
+        String path = new URL(list, rows[9]).getPath();
+        late.getOutputStream()
+            .write(("GET " + path + " HTTP/1.0\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
+        Thread.sleep(25);
+        check(
+            get(piece, "GET", null, 200)
+                .equals(new String(Router.fixture(), StandardCharsets.US_ASCII)));
+        check(late.getInputStream().read() == -1);
+      }
       check(j.ahead.await(1, java.util.concurrent.TimeUnit.SECONDS));
-      check(!j.stale && !j.early && j.requests.get() == 2);
+      check(!j.stale && j.early && j.requests.get() == 2);
       check(!j.blockedTarget);
       check(get(piece, "GET", "bytes=0-2", 206).equals("G!!"));
       check(j.requests.get() == 2);
@@ -127,6 +136,23 @@ public class Smoke {
     }
   }
 
+  private static void keepChecks(MediaPlayer player) throws Exception {
+    URL list = start(player, "keep.m3u8");
+    String[] rows = get(list, "GET", null, 200).split("\n");
+    check(Router.fourth.await(1, java.util.concurrent.TimeUnit.SECONDS));
+    // 0..2 cached, 3 still downloading. A seek to 0 must keep 3 and start 4.
+    for (int i = 0; i < 80 && Router.hits.get(2) == 0; i++) Thread.sleep(10);
+    check(Router.hits.get(2) == 1);
+    haier.v4.BudgetProbe.seek(player, 1200);
+    check(get(new URL(list, rows[3]), "GET", null, 200).length() == Router.fixture().length);
+    check(Router.fifth.await(1, java.util.concurrent.TimeUnit.SECONDS));
+    Router.releaseFourth.countDown();
+    check(get(new URL(list, rows[9]), "GET", null, 200).length() == Router.fixture().length);
+    check(!Router.lostFourth);
+    for (int i = 0; i < 5; i++) check(Router.hits.get(i) == 1);
+    Relay.detach(player);
+  }
+
   public static void main(String[] args) throws Exception {
     MediaPlayer player = new MediaPlayer();
     File dir = new File("test-cache");
@@ -140,6 +166,7 @@ public class Smoke {
       haier.v4.DiskProbe.exercise(dir);
       replayChecks(player);
       seekChecks(player);
+      keepChecks(player);
       for (String file : new String[] {"large.m3u8", "unknown.m3u8"}) {
         URL src = start(player, file);
         String[] items = get(src, "GET", null, 200).split("\n");

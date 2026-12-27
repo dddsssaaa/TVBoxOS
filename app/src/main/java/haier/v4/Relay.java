@@ -88,6 +88,46 @@ public final class Relay implements Runnable {
   private volatile Item focus;
   private volatile Item timeline;
   private volatile boolean seekPending;
+  private final Set<Item> previousTail = new HashSet<>();
+  private Item predicted;
+  private volatile long jumpAt;
+  private volatile int jumpId;
+
+  private boolean jumping() {
+    return jumpId != 0 && ms() - jumpAt < 12000;
+  }
+
+  // Bound the scan even if the player probes an already cached sequence.
+  // While the target is cold only one missing neighbour may use the second permit.
+  // Called with sessionLock. Cache hits still count against the byte limits.
+  private void setWindow(Item first, boolean jump) {
+    wanted.clear();
+    if (first == null || budget == 0) return;
+    wanted.add(first);
+    int ahead = BufferBudget.ahead(budget);
+    boolean cold = jump && seekPending && !window.containsKey(first);
+    int missing = cold ? 1 : ahead;
+    Item next = first.next;
+    for (int i = 0;
+        next != null && missing > 0 && i < ahead + (jump ? 3 : 0);
+        i++, next = next.next) {
+      if (!wanted.add(next)) break;
+      if (!jump || !window.containsKey(next)) missing--;
+    }
+    // Avoid evicting a ready neighbour just because a hole precedes it.
+    for (int n = 0; cold && n < 3 && next != null && window.containsKey(next); n++) {
+      if (!wanted.add(next)) break;
+      next = next.next;
+    }
+  }
+
+  private void warmAfter(Item first) {
+    Item next = first.next;
+    for (int n = wanted.size() - 1;
+        n > 0 && next != null && wanted.contains(next);
+        n--, next = next.next) schedule(next);
+  }
+
   private final Set<Download> jobs = new HashSet<>();
   // Also covers nested key requests and redirects made for a single segment.
   private final ThreadLocal<Download> download = new ThreadLocal<>();
@@ -314,6 +354,9 @@ public final class Relay implements Runnable {
       if (bytes > SegmentStore.MAX_FILE) throw new NoRoom();
       if (disk != null || bytes <= reserved) return;
       if (bytes <= CAP && working + bytes - reserved > budget) {
+        // Repeated short seeks often hit the previous three segments. Put new
+        // speculative data on disk first, subject to the existing quota.
+        if (!required && jumping() && canWarm(item) && spill()) return;
         synchronized (sessionLock) {
           reclaimRecent(budget - (((int) bytes + 16383) & ~16383) + reserved);
         }
@@ -589,6 +632,16 @@ public final class Relay implements Runnable {
         Frames cached = window.get(item);
         if (cached != null) {
           if (retain) {
+            if (jumping())
+              log(
+                  "jump "
+                      + jumpId
+                      + " hit seq="
+                      + item.number
+                      + " "
+                      + (cached.disk == null ? "ram" : "disk")
+                      + " elapsed="
+                      + (ms() - jumpAt));
             cached.refs++;
             if (cached.requestedBefore)
               log("replay hit seq=" + item.number + (cached.disk == null ? " ram" : " disk"));
@@ -702,12 +755,9 @@ public final class Relay implements Runnable {
       }
       if (budget == 0) recent.clear();
       focus = first;
-      wanted.clear();
-      int ahead = BufferBudget.ahead(budget);
-      Item next = first;
-      for (int i = 0; next != null && i <= ahead && budget > 0; i++, next = next.next) {
-        wanted.add(next);
-      }
+      if (seekPending) sessionLock.notifyAll();
+      boolean jump = !opening && jumping();
+      setWindow(first, jump);
       // Keep a ready disk hit for the current request even after RAM prefetch stops.
       if (budget == 0
           && (first.streaming != null
@@ -726,12 +776,11 @@ public final class Relay implements Runnable {
       if (opening) {
         startup = budget > 0 ? first : null;
         if (resumeMs > 0) seekPending = true;
+        schedule(first);
+        if (!seekPending) warmAfter(first);
+      } else if (jump || (!seekPending && first.track == null)) {
+        warmAfter(first);
       }
-      // On a cold seek reserve the first download slot for the current segment.
-      if (!opening && (seekPending || first.track != null)) return;
-      next = first;
-      for (int i = 0; next != null && i <= ahead && budget > 0; i++, next = next.next)
-        if (opening || i > 0) schedule(next);
     }
   }
 
@@ -816,11 +865,11 @@ public final class Relay implements Runnable {
     }
   }
 
-  // Called under sessionLock. Never queue speculative work ahead of a seek.
+  // Called under sessionLock. setWindow reserves capacity for the seek target.
   private void schedule(Item item) {
     if (closed
-        || (seekPending && item != focus)
         || item.scheduled
+        || item.streaming != null
         || budget <= 0
         || window.containsKey(item)) return;
     Download job = new Download(item, true);
@@ -850,17 +899,31 @@ public final class Relay implements Runnable {
     int removed = 0;
     synchronized (sessionLock) {
       if (closed) return;
+      previousTail.clear();
+      previousTail.addAll(wanted);
+      if (lastDemand != null) {
+        previousTail.add(lastDemand);
+        if (lastDemand.next != null) previousTail.add(lastDemand.next);
+      }
+      predicted = target;
+      jumpAt = ms();
+      jumpId++;
       seekPending = true;
       // The native player's GET is authoritative, even for a buffered seek
       // or a rounded position near the boundary between two segments.
       focus = startup = null;
-      wanted.clear();
-      if (target != null && budget > 0) wanted.add(target);
+      setWindow(target, true);
+      StringBuilder retained = new StringBuilder(), removedSeq = new StringBuilder();
       for (Download job : new ArrayList<Download>(jobs)) {
-        if (job.item == target || job.sending || job.cancelled) continue;
+        if (job.cancelled || job.sending) continue;
+        if (job.item == target || wanted.contains(job.item)) {
+          retained.append(job.item.number).append(',');
+          continue;
+        }
         Frames current = job.item.streaming;
         if (current != null && current.refs > 0) continue;
         job.cancelled = true;
+        removedSeq.append(job.item.number).append(',');
         if (job.speculative && preload.remove(job)) {
           job.finish();
           removed++;
@@ -868,6 +931,7 @@ public final class Relay implements Runnable {
           stop.add(job);
         }
       }
+      log("jump " + jumpId + " keep=" + retained + " drop=" + removedSeq);
       sessionLock.notifyAll();
     }
     // Do not hold the cache lock while OkHttp closes sockets.
@@ -890,10 +954,12 @@ public final class Relay implements Runnable {
   private void resumeAhead(Item first) {
     synchronized (sessionLock) {
       if (closed || first != focus) return;
-      if (seekPending) log("seek ready seq=" + first.number);
-      seekPending = false;
-      for (Item next = first.next; next != null && wanted.contains(next); next = next.next)
-        schedule(next);
+      if (seekPending) {
+        log("seek ready seq=" + first.number);
+        seekPending = false;
+        if (jumping()) setWindow(first, true);
+      }
+      warmAfter(first);
     }
   }
 
@@ -1056,6 +1122,29 @@ public final class Relay implements Runnable {
     }
   }
 
+  // Some MStar downloads reach the local socket just after seekTo(). Give
+  // the predicted GET a brief chance to supersede the old tail. If it never
+  // arrives, honour the actual GET (native rounding or a buffered seek).
+  private boolean obsoleteTail(Item item, Download job) throws InterruptedException {
+    synchronized (sessionLock) {
+      if (predicted == null
+          || !previousTail.contains(item)
+          || item == predicted
+          || item.next == predicted
+          || predicted.next == item
+          || wanted.contains(item)) return false;
+      long left;
+      while (!closed && !job.cancelled && focus == null && (left = jumpAt + 250 - ms()) > 0)
+        sessionLock.wait(left);
+      if (closed || job.cancelled) return true;
+      if (focus == predicted && ms() - jumpAt < 450 && !wanted.contains(item)) {
+        log("jump " + jumpId + " stale seq=" + item.number);
+        return true;
+      }
+      return false;
+    }
+  }
+
   private void handleRequest(
       BufferedInputStream request, OutputStream out, boolean head, Item item, String route)
       throws Exception {
@@ -1073,6 +1162,7 @@ public final class Relay implements Runnable {
         boolean startOfSegment =
             item.kind == SEG && !head && (range == null || range.equals("bytes=0-"));
         String name = route.substring(this.path.length());
+        if (!head && job != null && item.vodSegment && obsoleteTail(item, job)) return;
         if (startOfSegment || (!head && item.vodSegment && seekPending)) plan(item, false);
         if (item.track != null || item.vodSegment) {
           if (servePrepared(item, head, range, out)) return;
@@ -1119,7 +1209,17 @@ public final class Relay implements Runnable {
           if (item.kind == SEG) {
             log("segment " + name + " http=" + status);
           }
-          if (job != null) job.sending = true;
+          if (job != null) {
+            job.sending = true;
+            if (jumping())
+              log(
+                  "jump "
+                      + jumpId
+                      + " direct headers seq="
+                      + item.number
+                      + " elapsed="
+                      + (ms() - jumpAt));
+          }
           replied = true;
           header(
               out, status, mime, upstream.body().contentLength(), upstream.header("Content-Range"));
@@ -1293,6 +1393,17 @@ public final class Relay implements Runnable {
   private Frames loadOnce(Item item, boolean retain, long deadline) throws Exception {
     int n;
     long start = ms();
+    int id = jumpId;
+    if (jumping())
+      log(
+          "jump "
+              + id
+              + " fetch seq="
+              + item.number
+              + " foreground="
+              + retain
+              + " elapsed="
+              + (start - jumpAt));
     Cipher cipher = item.track == null ? null : mediaCipher(item, deadline);
     Fetch fetch = new Fetch();
     fetch.deadline = deadline;
@@ -1339,6 +1450,16 @@ public final class Relay implements Runnable {
         }
         log("disk ready seq=" + item.number + " bytes=" + frames.size + " ms=" + (ms() - start));
       }
+      if (jumping())
+        log(
+            "jump "
+                + jumpId
+                + " loaded seq="
+                + item.number
+                + " ms="
+                + (ms() - start)
+                + " elapsed="
+                + (ms() - jumpAt));
       if (item.front || item.number % 30 == 0) {
         log("TS ready seq=" + item.number + " bytes=" + frames.size + " ms=" + (ms() - start));
       }
@@ -1857,6 +1978,8 @@ public final class Relay implements Runnable {
           && (seekPending || (item.track != null && (range == null || range.equals("bytes=0-")))))
         resumeAhead(item);
       frames.play(out, head, range);
+      if (!head && jumping())
+        log("jump " + jumpId + " delivered seq=" + item.number + " elapsed=" + (ms() - jumpAt));
       if (!head && (range == null || range.equals("bytes=0-"))) {
         lastResponseNs = System.nanoTime();
         served = item.number;

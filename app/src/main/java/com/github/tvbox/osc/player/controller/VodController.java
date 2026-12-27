@@ -23,6 +23,7 @@ import androidx.recyclerview.widget.DiffUtil;
 
 import com.chad.library.adapter.base.BaseQuickAdapter;
 import com.github.tvbox.osc.R;
+import com.github.tvbox.osc.BuildConfig;
 import com.github.tvbox.osc.api.ApiConfig;
 import com.github.tvbox.osc.base.App;
 import com.github.tvbox.osc.bean.IJKCode;
@@ -863,15 +864,33 @@ public class VodController extends BaseController {
     private long simSlideOffset = 0;
     private long lastSlideTime = 0;
 
-    public void tvSlideStop() {
-        if (!simSlideStart)
-            return;
-        mControlWrapper.seekTo(simSeekPosition);
-        if (!mControlWrapper.isPlaying())
-            mControlWrapper.start();
+    // Merge quick taps before the native player starts a new HLS seek.
+    private final Runnable commitSlide = new Runnable() {
+        @Override public void run() {
+            if (isInPlaybackState()) tvSlideStop();
+            else cancelSlide();
+        }
+    };
+    private boolean awaitingTap, heldKey;
+    private int slideAnchor;
+
+    private void cancelSlide() {
+        mmHandler.removeCallbacks(commitSlide);
+        awaitingTap = false;
+        heldKey = false;
         simSlideStart = false;
         simSeekPosition = 0;
         simSlideOffset = 0;
+    }
+
+    public void tvSlideStop() {
+        if (!simSlideStart)
+            return;
+        int target = simSeekPosition;
+        cancelSlide();
+        mControlWrapper.seekTo(target);
+        if (!mControlWrapper.isPlaying())
+            mControlWrapper.start();
     }
     public void tvSlideStart(int dir) {
         int duration = (int) mControlWrapper.getDuration();
@@ -883,10 +902,16 @@ public class VodController extends BaseController {
         final float accelerationFactor = 2.0f; // 连续操作时的加速因子
         final long threshold = 800; // 操作间隔阈值500ms
 
-        if (!simSlideStart) {
+        if (awaitingTap) {
+            mmHandler.removeCallbacks(commitSlide);
+            awaitingTap = false;
+            simSlideOffset += (long) baseSkip * dir;
+        } else if (!simSlideStart) {
+            slideAnchor = (int) mControlWrapper.getCurrentPosition();
             simSlideStart = true;
             simSlideOffset = (long) baseSkip * dir;
         } else {
+            heldKey = true;
             if (currentTime - lastSlideTime <= threshold) {
                 simSlideOffset += (baseSkip * accelerationFactor * dir);
             } else {
@@ -894,7 +919,7 @@ public class VodController extends BaseController {
             }
         }
         lastSlideTime = currentTime;
-        int currentPosition = (int) mControlWrapper.getCurrentPosition();
+        int currentPosition = BuildConfig.HAIER ? slideAnchor : (int) mControlWrapper.getCurrentPosition();
         int position = (int) (currentPosition + simSlideOffset);
         if (position > duration) position = duration;
         if (position < 0) position = 0;
@@ -919,6 +944,9 @@ public class VodController extends BaseController {
     @Override
     protected void onPlayStateChanged(int playState) {
         super.onPlayStateChanged(playState);
+        if (playState == VideoView.STATE_IDLE || playState == VideoView.STATE_ERROR
+                || playState == VideoView.STATE_PLAYBACK_COMPLETED || playState == VideoView.STATE_PREPARING)
+            cancelSlide();
         videoPlayState = playState;
         switch (playState) {
             case VideoView.STATE_IDLE:
@@ -1011,7 +1039,13 @@ public class VodController extends BaseController {
         } else if (action == KeyEvent.ACTION_UP) {
             if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT || keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
                 if (isInPlayback) {
-                    tvSlideStop();
+                    if (BuildConfig.HAIER && simSlideStart && !heldKey) {
+                        awaitingTap = true;
+                        mmHandler.removeCallbacks(commitSlide);
+                        mmHandler.postDelayed(commitSlide, 160);
+                    } else {
+                        tvSlideStop();
+                    }
                     return true;
                 }
             }
@@ -1194,6 +1228,7 @@ public class VodController extends BaseController {
 
     @Override
     protected void onDetachedFromWindow() {
+        cancelSlide();
         super.onDetachedFromWindow();
         mHandler.removeCallbacks(myRunnable2);
     }
