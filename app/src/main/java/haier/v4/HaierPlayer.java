@@ -27,7 +27,14 @@ public final class HaierPlayer extends AndroidMediaPlayer {
 
   private boolean savedFiltered;
 
-  public void resumeAt(long pos, boolean filtered) {
+  private String previousCuts;
+
+  public String cuts() {
+    return Relay.cuts(mMediaPlayer);
+  }
+
+  public void resumeAt(long pos, boolean filtered, String cuts) {
+    previousCuts = cuts;
     savedFiltered = filtered;
     resumeMs = pos;
   }
@@ -129,7 +136,8 @@ public final class HaierPlayer extends AndroidMediaPlayer {
           headers,
           resumeMs,
           Hawk.get(HawkConfig.M3U8_PURIFY, true),
-          savedFiltered);
+          savedFiltered,
+          previousCuts);
     } catch (Exception e) {
       Trace.failed();
       mPlayerEventListener.onError();

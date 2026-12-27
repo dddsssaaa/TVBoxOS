@@ -144,6 +144,10 @@ public class DetailActivity extends BaseActivity {
     @Override
     protected void init() {
         haier.diag.Trace.detail();
+        // SurfaceView needs an alpha channel. Request it before the window's first draw
+        // so API 15 does not discard the opaque detail buffer on preview creation.
+        if (showPreview && com.github.tvbox.osc.BuildConfig.HAIER && android.os.Build.VERSION.SDK_INT == 15)
+            getWindow().setFormat(android.graphics.PixelFormat.TRANSLUCENT);
         EventBus.getDefault().register(this);
         initView();
         initViewModel();

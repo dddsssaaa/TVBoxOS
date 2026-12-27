@@ -41,6 +41,10 @@ public class SurfaceRenderView extends SurfaceView implements IRenderView, Surfa
     @Override
     public void attachToPlayer(@NonNull AbstractPlayer player) {
         this.mMediaPlayer = player;
+        // Preview can already be attached to a window before the source is resolved.
+        if (player instanceof haier.v4.HaierPlayer && getHolder().getSurface().isValid()) {
+            player.setDisplay(getHolder());
+        }
     }
 
     @Override
@@ -75,6 +79,7 @@ public class SurfaceRenderView extends SurfaceView implements IRenderView, Surfa
 
     @Override
     public void release() {
+        mMediaPlayer = null;
 
     }
 

@@ -186,6 +186,7 @@ public class PlayFragment extends BaseLazyFragment implements haier.routes.Route
             }
         });
         mVideoView = findViewById(R.id.mVideoView);
+        mVideoView.preparePreviewSurface();
         mPlayLoadTip = findViewById(R.id.play_load_tip);
         mPlayLoading = findViewById(R.id.play_loading);
         mPlayLoadErr = findViewById(R.id.play_load_error);

@@ -44,6 +44,7 @@ public final class Router {
   private final Recovery clock = new Recovery();
   private final String resumeKey;
   private boolean filtered;
+  private String savedCuts;
   private Runnable tick;
 
   private static void log(String s) {
@@ -203,6 +204,7 @@ public final class Router {
         else {
           r.clock.restore(r.prefs.getLong(r.resumeKey, 0));
           r.filtered = r.prefs.getBoolean(r.resumeKey + ".filtered", false);
+          r.savedCuts = r.prefs.getString(r.resumeKey + ".cuts", null);
         }
       }
       r.again = false;
@@ -344,12 +346,18 @@ public final class Router {
         .edit()
         .putLong(resumeKey, clock.position)
         .putBoolean(resumeKey + ".filtered", filtered)
+        .putString(resumeKey + ".cuts", savedCuts)
         .apply();
     clock.savedAt = SystemClock.elapsedRealtime();
   }
 
   private void clearCheckpoint() {
-    prefs.edit().remove(resumeKey).remove(resumeKey + ".filtered").apply();
+    prefs
+        .edit()
+        .remove(resumeKey)
+        .remove(resumeKey + ".filtered")
+        .remove(resumeKey + ".cuts")
+        .apply();
   }
 
   public static boolean filtered(MyVideoView view) {
@@ -357,10 +365,16 @@ public final class Router {
     return r != null && r.owner.routePlayer() == view && r.valid() && r.filtered;
   }
 
-  public static void timeline(MyVideoView view, boolean filtered, long mapped) {
+  public static String cuts(MyVideoView view) {
+    Router r = live;
+    return r != null && r.owner.routePlayer() == view && r.valid() ? r.savedCuts : null;
+  }
+
+  public static void timeline(MyVideoView view, boolean filtered, long mapped, String cuts) {
     Router r = live;
     if (r == null || r.owner.routePlayer() != view || !r.valid()) return;
-    if (r.filtered != filtered && r.clock.target > 0) r.clock.translate(mapped);
+    if (r.clock.target > 0 && mapped > 0 && r.clock.target != mapped) r.clock.translate(mapped);
+    r.savedCuts = cuts;
     r.filtered = filtered;
   }
 

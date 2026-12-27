@@ -64,6 +64,14 @@ public final class Relay implements Runnable {
   private static final String TAG = "HaierV4";
   private final BufferBudget memory;
   private boolean filterAds, savedFiltered;
+  private String previousCuts;
+  private volatile String currentCuts = "";
+
+  static String cuts(MediaPlayer mp) {
+    Relay relay = active(mp);
+    return relay == null ? "" : relay.currentCuts;
+  }
+
   private volatile long mappedResume;
   private volatile boolean filtered;
 
@@ -312,7 +320,10 @@ public final class Relay implements Runnable {
     boolean retired;
     int size;
 
+    final SegmentProbe probe;
+
     private Frames(Item item, boolean required) {
+      probe = item.join == null ? null : new SegmentProbe();
       this.item = item;
       this.required = required;
       this.pieces = new ArrayList<>();
@@ -415,6 +426,7 @@ public final class Relay implements Runnable {
         }
       }
       reserve(this.size + count);
+      if (probe != null) probe.feed(bytes, count);
       if (size < prefix.length)
         System.arraycopy(bytes, 0, prefix, size, Math.min(count, prefix.length - size));
       if (disk != null) {
@@ -515,6 +527,15 @@ public final class Relay implements Runnable {
 
   private static class Item {
     volatile Frames streaming;
+    SegmentProbe.Join join;
+    int index;
+
+    void report(SegmentProbe probe) {
+      if (probe == null) return;
+      String result = join.accept(index, probe.sample);
+      if (result != null) log(result);
+    }
+
     long cachedAt;
     volatile boolean encrypted;
     boolean front;
@@ -984,6 +1005,19 @@ public final class Relay implements Runnable {
       boolean filterAds,
       boolean savedFiltered)
       throws IOException {
+    attach(mediaPlayer, context, uri, map, resume, filterAds, savedFiltered, null);
+  }
+
+  static void attach(
+      MediaPlayer mediaPlayer,
+      Context context,
+      Uri uri,
+      Map<String, String> map,
+      long resume,
+      boolean filterAds,
+      boolean savedFiltered,
+      String previousCuts)
+      throws IOException {
     detach(mediaPlayer);
     String address = uri.toString();
     HttpUrl httpUrl =
@@ -1017,6 +1051,7 @@ public final class Relay implements Runnable {
     relay.resumeMs = resume;
     relay.filterAds = filterAds;
     relay.savedFiltered = savedFiltered;
+    relay.previousCuts = previousCuts;
     relay.mappedResume = resume;
     synchronized (live) {
       live.put(mediaPlayer, relay);
@@ -1442,6 +1477,7 @@ public final class Relay implements Runnable {
         log("HLS expected MPEG-TS");
         throw new IOException();
       }
+      item.report(frames.probe);
       if (frames.disk != null) {
         try {
           frames.disk.finish();
@@ -1623,7 +1659,18 @@ public final class Relay implements Runnable {
     long length = response.body().contentLength();
     InputStream in = response.body().byteStream();
     if (length <= 0 || length > Math.min(budget, 2 * BufferBudget.MIB) || !canWarm(item)) {
-      pipe(in, out);
+      if (item.join == null) pipe(in, out);
+      else {
+        SegmentProbe probe = new SegmentProbe();
+        byte[] bytes = new byte[16384];
+        long received = 0;
+        for (int n; (n = in.read(bytes)) != -1; ) {
+          out.write(bytes, 0, n);
+          probe.feed(bytes, n);
+          received += n;
+        }
+        if (length < 0 || received == length) item.report(probe);
+      }
       return;
     }
     Frames copy = new Frames(item, false);
@@ -1636,6 +1683,7 @@ public final class Relay implements Runnable {
         if (seekPending) resumeAhead(item);
         copy.append(bytes, n);
       }
+      if (copy.size == length) item.report(copy.probe);
       synchronized (sessionLock) {
         if (!closed && copy.size == length && canWarm(item) && !window.containsKey(item)) {
           copy.requestedBefore = true;
@@ -1686,14 +1734,30 @@ public final class Relay implements Runnable {
     // on Item; only the local player's rewritten view starts at zero.
     long scanStart = ms();
     AdBreaks.Durations durations = new AdBreaks.Durations();
+    durations.origin = SegmentProbe.identity(base.toString()) + "/";
     AdBreaks plan =
         compact && (filterAds || (resumeMs > 0 && savedFiltered)) && (playerHls || !hasKey)
             ? AdBreaks.scan(text, durations)
             : null;
     long scanned = ms();
     BitSet ads = filterAds && plan != null ? plan.skipped : null;
-    long startMs =
-        plan != null && savedFiltered != filterAds ? plan.translate(resumeMs, filterAds) : resumeMs;
+    long startMs = resumeMs;
+    if (compact && !hasVariants && (playerHls || !hasKey)) {
+      // Keep the shared movie position across editions. Undo a previous cut list
+      // only when it belongs to this media playlist, never to a backup site.
+      String scope = SegmentProbe.identity(base.host() + base.encodedPath()) + "|";
+      if (previousCuts == null || previousCuts.startsWith(scope))
+        startMs =
+            AdBreaks.remap(
+                resumeMs,
+                savedFiltered,
+                previousCuts == null ? null : previousCuts.substring(scope.length()),
+                filterAds,
+                plan);
+      currentCuts = scope + (ads == null ? "" : plan.timeline());
+      if (startMs != resumeMs) log("timeline " + resumeMs + " -> " + startMs);
+      if (ads != null) for (String cut : plan.decisions) log("ad cut " + cut);
+    }
     if (compact && !text.contains("#EXT-X-STREAM-INF")) {
       mappedResume = startMs;
       filtered = filterAds;
@@ -1807,6 +1871,10 @@ public final class Relay implements Runnable {
         boundary = false;
         Item segment = lazySegment(base, line, out, !windowed && segments < 2);
         segment.vodSegment = true;
+        if (filterAds && durations.observers != null) {
+          segment.index = upstreamIndex - 1;
+          segment.join = durations.observe(segment.index);
+        }
         segment.duration = segmentMs;
         segment.encrypted = encrypted || track != null;
         segment.track = track;
