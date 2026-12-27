@@ -50,6 +50,10 @@ public final class HaierPlayer extends AndroidMediaPlayer {
             || (Relay.duration(mMediaPlayer) > pos && Math.abs(pos - current) > 60000));
   }
 
+  public void beforeSeek(long pos, boolean restart) {
+    Relay.beforeSeek(mMediaPlayer, pos, restart);
+  }
+
   public String stats() {
     return Relay.stats(mMediaPlayer);
   }

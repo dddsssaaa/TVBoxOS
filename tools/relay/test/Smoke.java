@@ -83,6 +83,28 @@ public class Smoke {
     check(get(start(player, "many.m3u8"), "GET", null, 200).split("\n").length == 8468);
   }
 
+  private static void seekChecks(MediaPlayer player) throws Exception {
+    for (boolean secure : new boolean[] {true, false}) {
+      Router.Jump j = Router.jump = new Router.Jump();
+      URL list = start(player, secure ? "jumpS.m3u8" : "jumpP.m3u8");
+      get(list, "HEAD", null, 200);
+      check(j.blocked.await(2, java.util.concurrent.TimeUnit.SECONDS));
+      haier.v4.BudgetProbe.seek(player, 25000);
+      check(j.cancelled.await(1, java.util.concurrent.TimeUnit.SECONDS));
+      String[] rows = get(list, "GET", null, 200).split("\n");
+      URL piece = new URL(list, rows[13]);
+      check(
+          get(piece, "GET", null, 200)
+              .equals(new String(Router.fixture(), StandardCharsets.US_ASCII)));
+      check(j.ahead.await(1, java.util.concurrent.TimeUnit.SECONDS));
+      check(!j.stale && !j.early && j.requests.get() == 2);
+      check(!j.blockedTarget);
+      check(get(piece, "GET", "bytes=0-2", 206).equals("G!!"));
+      check(j.requests.get() == 2);
+      Relay.detach(player);
+    }
+  }
+
   private static void replayChecks(MediaPlayer player) throws Exception {
     URL list = start(player, "replay.m3u8");
     String[] rows = get(list, "GET", null, 200).split("\n");
@@ -93,13 +115,13 @@ public class Smoke {
     }
     check(get(new URL(list, rows[4]), "GET", null, 200).equals(expected));
     check(Router.loads.get(0) == 2);
-    for (int i = 6; i <= 9; i++) {
+    for (int i = 6; i <= 11; i++) {
       Context ctx = new Context();
-      ctx.memory.low = i >= 8;
+      ctx.memory.low = i == 8 || i == 9 || i == 11;
       Relay.attach(player, ctx, Uri.parse("https://origin.invalid/fault" + i + ".m3u8"), null);
       URL src = new URL(player.url);
       URL piece = new URL(src, get(src, "GET", null, 200).split("\n")[3]);
-      int status = i == 7 ? 502 : i == 8 ? 403 : 200;
+      int status = i == 7 || i >= 10 ? 502 : i == 8 ? 403 : 200;
       check(get(piece, "GET", null, status).equals(status == 200 ? "0123456789" : ""));
       check(Router.loads.get(i) == (i == 8 ? 1 : 2));
     }
@@ -117,6 +139,7 @@ public class Smoke {
       check(get(mp4, "GET", "bytes=2-4", 206).equals("234"));
       haier.v4.DiskProbe.exercise(dir);
       replayChecks(player);
+      seekChecks(player);
       for (String file : new String[] {"large.m3u8", "unknown.m3u8"}) {
         URL src = start(player, file);
         String[] items = get(src, "GET", null, 200).split("\n");

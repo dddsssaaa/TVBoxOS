@@ -55,7 +55,11 @@ public class MyVideoView extends VideoView {
     public void seekTo(long pos) {
         if (mCurrentPlayState != STATE_PREPARED && mMediaPlayer instanceof haier.v4.HaierPlayer) {
             haier.v4.HaierPlayer player = (haier.v4.HaierPlayer) mMediaPlayer;
-            if (player.needsWindow(pos, mCurrentPosition) && haier.routes.Router.seek(this, pos)) return;
+            if (pos >= 0 && isInPlaybackState()) {
+                boolean restart = player.needsWindow(pos, mCurrentPosition);
+                player.beforeSeek(pos, restart);
+                if (haier.routes.Router.seek(this, pos, mCurrentPosition, restart)) return;
+            }
         }
         super.seekTo(pos);
     }

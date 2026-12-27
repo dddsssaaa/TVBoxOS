@@ -14,6 +14,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.io.StringReader;
+import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -85,6 +86,11 @@ public final class Relay implements Runnable {
   private volatile int budget;
   private Item startup;
   private volatile Item focus;
+  private volatile Item timeline;
+  private volatile boolean seekPending;
+  private final Set<Download> jobs = new HashSet<>();
+  // Also covers nested key requests and redirects made for a single segment.
+  private final ThreadLocal<Download> download = new ThreadLocal<>();
   private volatile long sampledAt = -1000;
   private final SegmentStore store;
   private volatile boolean closed;
@@ -181,9 +187,9 @@ public final class Relay implements Runnable {
     Response openSegment(Item item, String range) throws IOException {
       try {
         return open(item.resolve(), range);
-      } catch (SocketTimeoutException timeout) {
+      } catch (SocketTimeoutException | ConnectException timeout) {
         close();
-        if (!item.vodSegment || !retryPause(item, true)) throw timeout;
+        if (!item.vodSegment || !retryPause(item, true, timeout)) throw timeout;
         deadline = ms() + 6000;
         return open(item.resolve(), range);
       }
@@ -225,6 +231,11 @@ public final class Relay implements Runnable {
           call.timeout().timeout(remaining, TimeUnit.MILLISECONDS);
         }
         Relay.this.calls.add(this.call);
+        Download job = download.get();
+        if (job != null) {
+          job.call = this.call;
+          if (job.cancelled) throw new IOException("obsolete segment");
+        }
         if (Relay.this.closed) {
           throw new IOException("stopped");
         }
@@ -551,7 +562,11 @@ public final class Relay implements Runnable {
 
   private boolean canWarm(Item item) {
     synchronized (sessionLock) {
-      return !closed && wanted.contains(item) && (working <= budget || item == focus);
+      Download job = download.get();
+      return !closed
+          && (job == null || !job.cancelled)
+          && wanted.contains(item)
+          && (working <= budget || item == focus);
     }
   }
 
@@ -585,16 +600,21 @@ public final class Relay implements Runnable {
         if (ms() < item.failedUntil) throw new SocketTimeoutException("retry exhausted");
         if (retain && item.track == null) return null; // stream a plain miss
       }
+      Download job = download.get();
+      if (job.cancelled) throw new IOException("obsolete segment");
       slots.acquire();
+      synchronized (sessionLock) {
+        job.hasSlot = true;
+      }
       try {
-        if (closed) throw new IOException("closed");
+        if (closed || job.cancelled) throw new IOException("stopped");
         if (!retain && !canWarm(item)) return null;
         Frames loaded = loadFrames(item, retain);
         synchronized (sessionLock) {
           item.streaming = null;
-          if (closed || (!retain && !wanted.contains(item))) {
+          if (closed || job.cancelled || (!retain && !wanted.contains(item))) {
             retire(loaded);
-            if (closed) throw new IOException("closed");
+            if (closed || job.cancelled) throw new IOException("stopped");
             return null;
           }
           if (retain) {
@@ -604,10 +624,11 @@ public final class Relay implements Runnable {
           if (wanted.contains(item) && (loaded.disk != null || working <= budget))
             window.put(item, loaded);
           else retire(loaded);
+          if (!retain && seekPending && startup == item) resumeAhead(item);
           return loaded;
         }
       } finally {
-        slots.release();
+        job.releaseSlot();
       }
     }
   }
@@ -654,9 +675,12 @@ public final class Relay implements Runnable {
     boolean lowDisk = sample >= 0 && store.low();
     synchronized (sessionLock) {
       if (closed) return;
+      Download job = download.get();
+      if (job != null && job.cancelled) return;
       // A probe of a recently served TS must not rewind the prefetch window.
       // Otherwise, 0 -> 1 -> 0 discards the already downloaded fourth lookahead.
       if (!opening
+          && !seekPending
           && !lowDisk
           && budget > 0
           && (sample < 0 || sample == budget)
@@ -699,9 +723,12 @@ public final class Relay implements Runnable {
         }
       }
       trim(budget, false);
-      if (opening) startup = budget > 0 ? first : null;
+      if (opening) {
+        startup = budget > 0 ? first : null;
+        if (resumeMs > 0) seekPending = true;
+      }
       // On a cold seek reserve the first download slot for the current segment.
-      if (!opening && first.track != null) return;
+      if (!opening && (seekPending || first.track != null)) return;
       next = first;
       for (int i = 0; next != null && i <= ahead && budget > 0; i++, next = next.next)
         if (opening || i > 0) schedule(next);
@@ -742,30 +769,131 @@ public final class Relay implements Runnable {
     }
   }
 
-  private void schedule(final Item item) {
-    if (item.scheduled || budget <= 0 || window.containsKey(item)) return;
+  private final class Download implements Runnable {
+    final Item item;
+    volatile boolean cancelled;
+    volatile Call call;
+
+    final boolean speculative;
+    volatile boolean sending;
+    boolean hasSlot;
+
+    Download(Item item, boolean speculative) {
+      this.item = item;
+      this.speculative = speculative;
+    }
+
+    void releaseSlot() {
+      synchronized (sessionLock) {
+        if (hasSlot) {
+          hasSlot = false;
+          slots.release();
+        }
+      }
+    }
+
+    void finish() {
+      jobs.remove(this);
+      if (speculative) item.scheduled = false;
+      sessionLock.notifyAll();
+    }
+
+    @Override
+    public void run() {
+      download.set(this);
+      try {
+        if (canWarm(item)) acquire(item, false);
+      } catch (NoRoom ignored) {
+        // A foreground request may still use the streaming path.
+      } catch (Exception e) {
+        if (!closed && !cancelled) log("preload " + brief(e));
+      } finally {
+        download.remove();
+        synchronized (sessionLock) {
+          finish();
+        }
+      }
+    }
+  }
+
+  // Called under sessionLock. Never queue speculative work ahead of a seek.
+  private void schedule(Item item) {
+    if (closed
+        || (seekPending && item != focus)
+        || item.scheduled
+        || budget <= 0
+        || window.containsKey(item)) return;
+    Download job = new Download(item, true);
+    jobs.add(job);
     item.scheduled = true;
     try {
-      preload.execute(
-          new Runnable() {
-            public void run() {
-              try {
-                if (!canWarm(item)) return;
-                acquire(item, false);
-              } catch (NoRoom ignored) {
-                // Normal on a large segment or memory pressure. Demand loading wins.
-              } catch (Exception e) {
-                if (!closed) log("preload " + brief(e));
-              } finally {
-                synchronized (sessionLock) {
-                  item.scheduled = false;
-                  sessionLock.notifyAll();
-                }
-              }
-            }
-          });
+      preload.execute(job);
     } catch (RejectedExecutionException e) {
-      item.scheduled = false;
+      job.finish();
+    }
+  }
+
+  static void beforeSeek(MediaPlayer player, long pos, boolean restart) {
+    Relay relay = active(player);
+    if (relay == null || relay.closed) return;
+    Item target = restart ? null : relay.timeline;
+    long base = relay.offsetMs;
+    while (target != null && target.next != null && base + target.duration <= pos) {
+      base += target.duration;
+      target = target.next;
+    }
+    relay.prioritize(target);
+  }
+
+  private void prioritize(Item target) {
+    ArrayList<Download> stop = new ArrayList<>();
+    int removed = 0;
+    synchronized (sessionLock) {
+      if (closed) return;
+      seekPending = true;
+      // The native player's GET is authoritative, even for a buffered seek
+      // or a rounded position near the boundary between two segments.
+      focus = startup = null;
+      wanted.clear();
+      if (target != null && budget > 0) wanted.add(target);
+      for (Download job : new ArrayList<Download>(jobs)) {
+        if (job.item == target || job.sending || job.cancelled) continue;
+        Frames current = job.item.streaming;
+        if (current != null && current.refs > 0) continue;
+        job.cancelled = true;
+        if (job.speculative && preload.remove(job)) {
+          job.finish();
+          removed++;
+        } else {
+          stop.add(job);
+        }
+      }
+      sessionLock.notifyAll();
+    }
+    // Do not hold the cache lock while OkHttp closes sockets.
+    for (Download job : stop) {
+      Call call = job.call;
+      if (call != null) call.cancel();
+      // DNS and socket teardown may outlive cancel(). Return the reservation
+      // once, so a new demand need not wait for a cancelled worker to unwind.
+      job.releaseSlot();
+    }
+    log(
+        "seek priority seq="
+            + (target == null ? -1 : target.number)
+            + " dropped="
+            + removed
+            + " cancelled="
+            + stop.size());
+  }
+
+  private void resumeAhead(Item first) {
+    synchronized (sessionLock) {
+      if (closed || first != focus) return;
+      if (seekPending) log("seek ready seq=" + first.number);
+      seekPending = false;
+      for (Item next = first.next; next != null && wanted.contains(next); next = next.next)
+        schedule(next);
     }
   }
 
@@ -909,6 +1037,28 @@ public final class Relay implements Runnable {
       fail(out, 404);
       return;
     }
+    Download job = item.kind == SEG ? new Download(item, false) : null;
+    if (job != null) {
+      synchronized (sessionLock) {
+        jobs.add(job);
+      }
+      download.set(job);
+    }
+    try {
+      handleRequest(request, out, head, item, route);
+    } finally {
+      if (job != null) {
+        download.remove();
+        synchronized (sessionLock) {
+          job.finish();
+        }
+      }
+    }
+  }
+
+  private void handleRequest(
+      BufferedInputStream request, OutputStream out, boolean head, Item item, String route)
+      throws Exception {
     String range = null;
     int lineNumber = 0;
     while (lineNumber < 60) {
@@ -918,10 +1068,12 @@ public final class Relay implements Runnable {
           fail(out, 416);
           return;
         }
+        Download job = download.get();
+        if (job != null && job.cancelled) return;
         boolean startOfSegment =
             item.kind == SEG && !head && (range == null || range.equals("bytes=0-"));
         String name = route.substring(this.path.length());
-        if (startOfSegment) plan(item, false);
+        if (startOfSegment || (!head && item.vodSegment && seekPending)) plan(item, false);
         if (item.track != null || item.vodSegment) {
           if (servePrepared(item, head, range, out)) return;
         }
@@ -967,6 +1119,7 @@ public final class Relay implements Runnable {
           if (item.kind == SEG) {
             log("segment " + name + " http=" + status);
           }
+          if (job != null) job.sending = true;
           replied = true;
           header(
               out, status, mime, upstream.body().contentLength(), upstream.header("Content-Range"));
@@ -974,6 +1127,7 @@ public final class Relay implements Runnable {
             if (startOfSegment && item.vodSegment && status == 200)
               pipeSegment(item, upstream, out);
             else pipe(upstream.body().byteStream(), out);
+            if (item.vodSegment && seekPending) resumeAhead(item);
           }
           out.flush();
           return;
@@ -1100,16 +1254,19 @@ public final class Relay implements Runnable {
     return item;
   }
 
-  private boolean retryPause(Item item, boolean required) {
-    if (closed || (!required && item != focus)) return false;
+  private boolean retryPause(Item item, boolean required, IOException reason) {
+    Download job = download.get();
+    if (closed || (job != null && job.cancelled) || (!required && item != focus)) return false;
     try {
       Thread.sleep(180);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       return false;
     }
-    if (closed || (!required && (item != focus || !canWarm(item)))) return false;
-    log("timeout retry seq=" + item.number);
+    if (closed
+        || (job != null && job.cancelled)
+        || (!required && (item != focus || !canWarm(item)))) return false;
+    log((reason instanceof ConnectException ? "connect" : "timeout") + " retry seq=" + item.number);
     return true;
   }
 
@@ -1118,14 +1275,16 @@ public final class Relay implements Runnable {
   private Frames loadFrames(Item item, boolean retain) throws Exception {
     try {
       return loadOnce(item, retain, 0);
-    } catch (SocketTimeoutException failure) {
-      if (!retryPause(item, retain)) throw failure;
+    } catch (SocketTimeoutException | ConnectException failure) {
+      if (!retryPause(item, retain, failure)) throw failure;
       try {
         Frames value = loadOnce(item, retain, ms() + 6000);
         log("retry ready seq=" + item.number);
         return value;
       } catch (IOException e) {
-        if (!(e instanceof NoRoom)) item.failedUntil = ms() + 1500;
+        Download job = download.get();
+        if (!(e instanceof NoRoom) && (job == null || !job.cancelled))
+          item.failedUntil = ms() + 1500;
         throw e;
       }
     }
@@ -1353,6 +1512,7 @@ public final class Relay implements Runnable {
       byte[] bytes = new byte[16384];
       for (int n; (n = in.read(bytes)) != -1; ) {
         out.write(bytes, 0, n);
+        if (seekPending) resumeAhead(item);
         copy.append(bytes, n);
       }
       synchronized (sessionLock) {
@@ -1574,6 +1734,7 @@ public final class Relay implements Runnable {
         first.front = true;
         if (first.next != null) first.next.front = true;
       }
+      if (first.vodSegment) timeline = first;
       plan(first, true);
     }
     log(
@@ -1679,6 +1840,7 @@ public final class Relay implements Runnable {
       frames = acquire(item, true);
       if (frames == null) return false;
     } catch (Exception e) {
+      if (download.get() != null && download.get().cancelled) return true;
       if (!closed) log("HLS input failed seq=" + item.number + " " + brief(e));
       if (item.track == null && ms() >= item.failedUntil) return false;
       if (e instanceof NoRoom && !closed) {
@@ -1691,14 +1853,9 @@ public final class Relay implements Runnable {
       return true;
     }
     try {
-      if (!head && item.track != null && (range == null || range.equals("bytes=0-"))) {
-        synchronized (sessionLock) {
-          if (item == focus) {
-            for (Item next = item.next; next != null && wanted.contains(next); next = next.next)
-              schedule(next);
-          }
-        }
-      }
+      if (!head
+          && (seekPending || (item.track != null && (range == null || range.equals("bytes=0-")))))
+        resumeAhead(item);
       frames.play(out, head, range);
       if (!head && (range == null || range.equals("bytes=0-"))) {
         lastResponseNs = System.nanoTime();
@@ -1733,6 +1890,7 @@ public final class Relay implements Runnable {
       Response res = fetch.openSegment(item, null);
       if (res.code() != 200) throw new IOException("upstream");
       InputStream src = res.body().byteStream();
+      if (download.get() != null) download.get().sending = true;
       header(out, 200, "video/mp2t", -1, null);
       replied = true;
       if (!head) {
@@ -1741,6 +1899,7 @@ public final class Relay implements Runnable {
           out.write(output, 0, cipher.update(input, 0, n, output, 0));
         if (!closed) {
           out.write(output, 0, cipher.doFinal(output, 0));
+          if (seekPending) resumeAhead(item);
           served = item.number;
           tailDelivered = item.next == null;
           lastResponseNs = System.nanoTime();

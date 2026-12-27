@@ -4,8 +4,23 @@ import java.io.IOException;
 import okhttp3.*;
 
 public final class Router {
+  public static final class Jump {
+    public final java.util.concurrent.CountDownLatch target =
+        new java.util.concurrent.CountDownLatch(1);
+    public final java.util.concurrent.CountDownLatch blocked =
+        new java.util.concurrent.CountDownLatch(2);
+    public final java.util.concurrent.CountDownLatch cancelled =
+        new java.util.concurrent.CountDownLatch(2);
+    public final java.util.concurrent.CountDownLatch ahead =
+        new java.util.concurrent.CountDownLatch(1);
+    public final java.util.concurrent.atomic.AtomicInteger requests =
+        new java.util.concurrent.atomic.AtomicInteger();
+    public volatile boolean stale, early, ready, blockedTarget;
+  }
+
+  public static Jump jump;
   public static final java.util.concurrent.atomic.AtomicIntegerArray loads =
-      new java.util.concurrent.atomic.AtomicIntegerArray(10);
+      new java.util.concurrent.atomic.AtomicIntegerArray(12);
   public static final java.util.concurrent.CountDownLatch parallel =
       new java.util.concurrent.CountDownLatch(2);
   public static final java.util.concurrent.atomic.AtomicInteger pressureLoads =
@@ -66,6 +81,56 @@ public final class Router {
                   .protocol(Protocol.HTTP_1_1)
                   .code(200)
                   .message("OK");
+          if (path.startsWith("/jump")) {
+            Jump j = jump;
+            boolean secure = path.startsWith("/jumpS");
+            if (path.endsWith(".m3u8")) {
+              String text = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n";
+              if (secure)
+                text +=
+                    "#EXT-X-KEY:METHOD=AES-128,URI=\"asset.key\",IV=0x0000000000000000000000000000002a\n";
+              for (int i = 0; i < 7; i++)
+                text += "#EXTINF:5,\n" + (secure ? "jumpS" : "jumpP") + i + ".ts\n";
+              return response.body(ResponseBody.create(null, text + "#EXT-X-ENDLIST\n")).build();
+            }
+            int n = path.charAt(6) - '0';
+            if (n < 2) {
+              j.blocked.countDown();
+              for (int i = 0; i < 800 && !chain.call().isCanceled(); i++) {
+                try {
+                  Thread.sleep(5);
+                } catch (InterruptedException e) {
+                  throw new IOException(e);
+                }
+              }
+              if (chain.call().isCanceled()) {
+                j.cancelled.countDown();
+                // Simulate a cancelled transport which is slow to unwind. The
+                // demand must get a permit before these two workers return.
+                try {
+                  if (!j.target.await(2, java.util.concurrent.TimeUnit.SECONDS))
+                    j.blockedTarget = true;
+                } catch (InterruptedException e) {
+                  throw new IOException(e);
+                }
+              }
+              throw new IOException("stale");
+            }
+            if (n < 5) j.stale = true;
+            if (n == 5) {
+              j.target.countDown();
+              if (j.requests.incrementAndGet() == 1)
+                throw new java.net.ConnectException("temporary");
+              j.ready = true;
+            }
+            if (n == 6) {
+              if (!j.ready) j.early = true;
+              j.ahead.countDown();
+            }
+            return response
+                .body(ResponseBody.create(null, secure ? segment(fixture()) : fixture()))
+                .build();
+          }
           if (path.equals("/replay.m3u8")) {
             StringBuilder list =
                 new StringBuilder(
@@ -84,7 +149,7 @@ public final class Router {
             return response.body(ResponseBody.create(null, segment(fixture()))).build();
           }
           if (path.startsWith("/fault")) {
-            int i = path.charAt(6) - '0';
+            int i = Integer.parseInt(path.substring(6, path.indexOf('.')));
             if (path.endsWith(".m3u8"))
               return response
                   .body(
@@ -95,6 +160,7 @@ public final class Router {
                               + ".ts\n#EXT-X-ENDLIST\n"))
                   .build();
             int count = loads.incrementAndGet(i);
+            if (i >= 10) throw new java.net.ConnectException("offline");
             if (i == 7 || (i == 6 || i == 9) && count == 1)
               throw new java.net.SocketTimeoutException();
             if (i == 8) response.code(403);

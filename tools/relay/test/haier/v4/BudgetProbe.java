@@ -4,6 +4,10 @@ import android.media.MediaPlayer;
 import java.lang.reflect.Field;
 
 public final class BudgetProbe {
+  public static void seek(MediaPlayer player, long pos) {
+    Relay.beforeSeek(player, pos, false);
+  }
+
   public static boolean within(MediaPlayer player, int expected, int retained) throws Exception {
     Relay r = Relay.active(player);
     Field budget = Relay.class.getDeclaredField("budget");

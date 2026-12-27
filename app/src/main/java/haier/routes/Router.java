@@ -398,10 +398,13 @@ public final class Router {
     return false;
   }
 
-  public static boolean seek(MyVideoView view, long pos) {
+  public static boolean seek(MyVideoView view, long pos, long from, boolean restart) {
     Router r = live;
     if (r == null || r.owner.routePlayer() != view || !r.valid() || !r.playing) return false;
-    r.clock.restore(Math.max(1, pos));
+    r.clock.seek(pos, from, SystemClock.elapsedRealtime());
+    r.checkpoint();
+    log("seek target=" + pos + " from=" + from + " restart=" + restart);
+    if (!restart) return false;
     r.restart("seek", true);
     return true;
   }

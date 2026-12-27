@@ -216,9 +216,10 @@ final class Net {
     long start = System.nanoTime() / 1000000L;
     try {
       String result = probe(url, worker, false);
-      if (!"timeout".equals(result) || cancelled || Thread.currentThread().isInterrupted())
-        return result;
-      Trace.route("probe timeout retry");
+      if (!("timeout".equals(result) || "connect".equals(result))
+          || cancelled
+          || Thread.currentThread().isInterrupted()) return result;
+      Trace.route("probe " + result + " retry");
       return probe(url, worker, true);
     } finally {
       Trace.route("probe ms=" + (System.nanoTime() / 1000000L - start));
@@ -261,6 +262,8 @@ final class Net {
     } catch (SSLException e) {
       Trace.route("tls " + reason(e));
       return "tls";
+    } catch (java.net.ConnectException e) {
+      return "connect";
     } catch (InterruptedIOException e) {
       return e instanceof java.net.SocketTimeoutException || "timeout".equals(e.getMessage())
           ? "timeout"

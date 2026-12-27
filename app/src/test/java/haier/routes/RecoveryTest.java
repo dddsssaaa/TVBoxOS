@@ -14,11 +14,61 @@ public class RecoveryTest {
   }
 
   @Test
+  public void failedShortSeekRetriesAndSwitchesAtUserTarget() {
+    playing(6971840);
+    clock.seek(7001840, 6971840, 3000);
+    assertFalse(clock.sample(4000, 6972840, 8399760));
+    assertFalse(clock.sample(5000, 6973840, 8399760));
+    assertTrue(clock.interrupt());
+    assertEquals(7001840, clock.target);
+    clock.start(6000);
+    assertFalse(clock.interrupt());
+    assertEquals(7001840, clock.target);
+    clock.start(7000);
+    assertFalse(clock.sample(8000, 7000000, 8399760));
+    assertTrue(clock.sample(9000, 7001000, 8399760));
+    assertEquals(0, clock.target);
+    assertEquals(7001000, clock.position);
+  }
+
+  @Test
+  public void rewindAndSecondSeekIgnoreOldSamples() {
+    playing(60000);
+    clock.seek(70000, 60000, 3000);
+    clock.seek(40000, 60000, 3500);
+    clock.sample(4100, 61000, 120000);
+    clock.sample(5100, 62000, 120000);
+    assertEquals(40000, clock.position);
+    assertFalse(clock.expired(27499));
+    assertTrue(clock.expired(27500));
+    assertTrue(clock.interrupt());
+    assertEquals(40000, clock.target);
+  }
+
+  @Test
+  public void restartedSeekKeepsMappedTargetUntilProgress() {
+    playing(10000);
+    clock.seek(115000, 10000, 2200);
+    clock.start(3000);
+    clock.translate(102000);
+    assertFalse(clock.interrupt());
+    assertEquals(102000, clock.target);
+    assertEquals(102000, clock.position);
+  }
+
+  @Test
   public void prematureEndRetriesNearLastMovingFrame() {
     playing(4073400);
     assertTrue(clock.earlyEnd());
     assertTrue(clock.interrupt());
     assertEquals(4070400, clock.target);
+  }
+
+  @Test
+  public void seekToFinalFrameDoesNotRestart() {
+    playing(8475000);
+    clock.seek(8505000, 8475000, 3000);
+    assertFalse(clock.earlyEnd());
   }
 
   @Test
